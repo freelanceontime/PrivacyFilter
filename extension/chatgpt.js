@@ -174,6 +174,15 @@
     // visibility filter, which would otherwise drop every single-line break.
     if (tag === 'BR') { out.parts.push({gap: 1}); return; }
     if (!rendered(node)) return;
+    // ChatGPT's code-block toolbar — the "</> Bash" language label plus the wrap
+    // and copy buttons — is a short row that carries a copy control but no code
+    // of its own, sitting above the <pre>. Skip it whole so the language label
+    // ("Bash", "Python", a filename) never lands in the captured answer. A
+    // genuine copyable document also lacks a <pre> but runs far longer and is
+    // fenced below, so the short-length guard keeps it; the code's own <pre>
+    // carries no copy control, so it is never caught here.
+    if (node.querySelector(COPY_CONTROL) && !node.querySelector('pre') &&
+        node.textContent.trim().length <= 24) return;
     // ChatGPT frames a returned document or code sample in a container with its
     // own copy control. Fence it so the local page can present it as a block
     // beside the prose, the way ChatGPT does.

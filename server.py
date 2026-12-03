@@ -14,6 +14,7 @@ import urllib.request
 from flask import Flask, jsonify, request, session, send_from_directory
 
 CONFIG = Path(__file__).resolve().parent / 'config.json'
+GLOSSARY = Path(__file__).resolve().parent / 'glossary.json'
 
 
 def load_config():
@@ -54,8 +55,81 @@ STARTED = time.time()
 PORT = 8787
 ORIGIN = f'http://127.0.0.1:{PORT}'
 lock = threading.RLock()
+glossary_lock = threading.Lock()
 chats = {}
 executor = ThreadPoolExecutor(max_workers=2)
+
+
+def load_glossary():
+    """Persistent 'remembered terms': values the user has flagged before, hidden
+    automatically in every future message. Stored loopback-only beside the app
+    and gitignored — it holds real client names. Returns a clean, deduplicated
+    list of {'text', 'kind'}; a missing or malformed file is simply empty."""
+    try:
+        data = json.loads(GLOSSARY.read_text(encoding='utf-8'))
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError) as error:
+        print(f'Ignoring {GLOSSARY.name}: {error}', flush=True)
+        return []
+    terms, seen = [], set()
+    for item in (data.get('terms') if isinstance(data, dict) else None) or []:
+        if not isinstance(item, dict):
+            continue
+        text_value = item.get('text')
+        kind = item.get('kind')
+        if not isinstance(text_value, str) or not text_value.strip() or len(text_value) > 200:
+            continue
+        if kind not in detector.KINDS:
+            continue
+        text_value = text_value.strip()
+        key = text_value.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        terms.append({'text': text_value, 'kind': kind})
+    return terms
+
+
+def save_glossary(terms):
+    GLOSSARY.write_text(json.dumps({'terms': terms}, ensure_ascii=False, indent=2) + '\n',
+                        encoding='utf-8')
+
+
+def remember_term(text_value, kind):
+    """Add one flagged value to the glossary (case-insensitive dedup). Never
+    raises: a glossary that cannot be written must not fail the mark itself."""
+    if not isinstance(text_value, str) or not text_value.strip() or len(text_value) > 200:
+        return
+    if kind not in detector.KINDS:
+        return
+    # Never persist a credential to disk: a flagged SECRET is still masked in the
+    # current message, but remembering it would leave a password/token in
+    # plaintext in glossary.json, and secrets rotate. Labelled secrets are caught
+    # by rule anyway. Everything else (clients, people, projects) is remembered.
+    if kind == 'SECRET':
+        return
+    text_value = text_value.strip()
+    with glossary_lock:
+        terms = load_glossary()
+        if any(term['text'].casefold() == text_value.casefold() for term in terms):
+            return
+        terms.append({'text': text_value, 'kind': kind})
+        try:
+            save_glossary(terms)
+        except OSError as error:
+            print(f'Could not write {GLOSSARY.name}: {error}', flush=True)
+
+
+def forget_terms(texts):
+    drop = {text.strip().casefold() for text in texts if isinstance(text, str) and text.strip()}
+    with glossary_lock:
+        terms = [term for term in load_glossary() if term['text'].casefold() not in drop]
+        try:
+            save_glossary(terms)
+        except OSError as error:
+            print(f'Could not write {GLOSSARY.name}: {error}', flush=True)
+        return terms
 
 
 @app.before_request
@@ -285,8 +359,10 @@ def redact_job(chat_id, generation, original, vault, history, review=False):
             chat = chats.get(chat_id)
             if chat and chat['generation'] == generation:
                 chat['progress'] = message
+    glossary = load_glossary()
     try:
-        candidate, cloud_history, redacted, outbound = prepare(original, vault, history, progress)
+        candidate, cloud_history, redacted, outbound = prepare(original, vault, history, progress,
+                                                               glossary=glossary)
         with lock:
             chat = chats.get(chat_id)
             if not chat or chat['generation'] != generation:
@@ -305,7 +381,8 @@ def redact_job(chat_id, generation, original, vault, history, review=False):
         # so nothing is sent until a person has checked it.
         try:
             candidate, cloud_history, redacted, outbound = prepare(
-                original, vault, history, progress, local_call=lambda *_a, **_k: {'entities': []})
+                original, vault, history, progress, glossary=glossary,
+                local_call=lambda *_a, **_k: {'entities': []})
         except Exception:
             with lock:
                 chat = chats.get(chat_id)
@@ -361,7 +438,24 @@ def mark(chat_id):
         chat['pending'].update(redacted=redacted, outbound=outbound, references=len(candidate.values))
         chat.update(vault=candidate, staged_history=cloud_history,
                     progress='Review before sending')
+        # Remember what the user just flagged, so this value is hidden
+        # automatically in every future message, in this chat and new ones.
+        remember_term(body.get('text'), body.get('kind'))
         return jsonify(view(chat))
+
+
+@app.get('/api/glossary')
+def glossary_list():
+    return jsonify(terms=load_glossary())
+
+
+@app.post('/api/glossary/remove')
+def glossary_remove():
+    body = request.get_json(silent=True)
+    texts = body.get('texts') if isinstance(body, dict) else None
+    if not isinstance(texts, list):
+        return jsonify(error='Provide the terms to remove.'), 400
+    return jsonify(terms=forget_terms(texts))
 
 
 @app.post('/api/chats/<chat_id>/approve')

@@ -317,7 +317,7 @@ window.addEventListener('message', async event => {
   if (data.type === 'stale') {
     connected = false; chatSignedIn = false; updateSetup();
     $('connection').classList.remove('connected');
-    $('connection-text').textContent = 'Companion updated — reload this page to reconnect';
+    $('connection-text').textContent = 'Extension updated — reload this page to reconnect';
     return;
   }
   if (data.type === 'status') {
@@ -328,7 +328,7 @@ window.addEventListener('message', async event => {
   }
   if (data.type === 'ready') {
     const wasConnected = connected;
-    connected = true; $('connection').classList.add('connected'); $('connection-text').textContent = 'Chrome companion connected';
+    connected = true; $('connection').classList.add('connected'); $('connection-text').textContent = 'Chrome Extension Connected';
     if (data.version) $('connection-text').textContent += ' · v' + data.version;
     // The app updates itself on launch; the browser will not, so say plainly
     // when the loaded companion is older than the one in this folder.
@@ -491,6 +491,53 @@ function settingsStatus(message, failed) {
 api('settings', null, 'GET').then(showSettings).catch(() => {});
 api('health', null, 'GET').then(health => { packagedExtension = health.extension_version || null; }).catch(() => {});
 
+// Remembered terms (the persistent glossary). Flagging a value in Review adds it
+// here on the server; this panel lists them and lets the user remove any.
+const GLOSSARY_KINDS = {CLIENT: 'Client', PERSON: 'Person', EMAIL: 'Email', URL: 'URL',
+  SECRET: 'Secret', PROJECT: 'Project', SCOPE: 'Scope', PATH: 'Path', VALUE: 'Value'};
+function updateGlossaryButton() {
+  const any = $('glossary-list').querySelectorAll('.glossary-check:checked').length > 0;
+  $('glossary-remove').disabled = !any;
+}
+function renderGlossary(terms) {
+  const box = $('glossary-list');
+  box.textContent = '';
+  if (!Array.isArray(terms) || !terms.length) {
+    const empty = document.createElement('p');
+    empty.className = 'setup-note';
+    empty.textContent = 'Nothing remembered yet. Flag a value in Review to add it.';
+    box.appendChild(empty);
+    $('glossary-remove').disabled = true;
+    return;
+  }
+  for (const term of terms) {
+    const row = document.createElement('label');
+    row.className = 'glossary-row';
+    const check = document.createElement('input');
+    check.type = 'checkbox'; check.className = 'glossary-check'; check.value = term.text;
+    check.onchange = updateGlossaryButton;
+    const text = document.createElement('span');
+    text.className = 'glossary-term'; text.textContent = term.text;   // textContent: never interpret stored values as markup
+    const kind = document.createElement('em');
+    kind.className = 'glossary-kind'; kind.textContent = GLOSSARY_KINDS[term.kind] || term.kind;
+    row.append(check, text, kind);
+    box.appendChild(row);
+  }
+  updateGlossaryButton();
+}
+async function loadGlossary() {
+  try { renderGlossary((await api('glossary', null, 'GET')).terms || []); } catch {}
+}
+$('glossary-remove').onclick = async () => {
+  const texts = [...$('glossary-list').querySelectorAll('.glossary-check:checked')].map(c => c.value);
+  if (!texts.length) return;
+  try {
+    renderGlossary((await api('glossary/remove', {texts})).terms || []);
+    settingsStatus(texts.length === 1 ? 'Removed 1 remembered term.'
+      : `Removed ${texts.length} remembered terms.`);
+  } catch (e) { settingsStatus(e.message, true); }
+};
+
 // The filtering model is on the network: say what was actually checked, rather
 // than showing a healthy light for a service nobody has spoken to.
 async function checkModel() {
@@ -520,6 +567,7 @@ window.addEventListener('focus', checkModel);
 $('settings-button').onclick = async () => {
   settingsStatus('');
   try { showSettings(await api('settings', null, 'GET')); } catch (e) { settingsStatus(e.message, true); }
+  loadGlossary();
   $('settings').showModal();
 };
 $('close-settings').onclick = () => $('settings').close();
@@ -561,5 +609,5 @@ function ping() {
   askStatus();
 }
 setInterval(ping, 3000); ping();
-setTimeout(() => { if (!connected) $('connection-text').textContent = 'Connect the Chrome companion to use your ChatGPT account'; }, 1600);
+setTimeout(() => { if (!connected) $('connection-text').textContent = 'Connect the Chrome extension to use your ChatGPT account'; }, 1600);
 newChat();

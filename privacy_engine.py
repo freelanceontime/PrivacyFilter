@@ -56,7 +56,7 @@ def mask_known(text, vault):
     return ''.join(parts)
 
 
-def prepare(original, vault, history, progress, local_call=None):
+def prepare(original, vault, history, progress, local_call=None, glossary=()):
     if not isinstance(original, str) or not original.strip() or len(original) > 12000:
         raise Blocked('Enter between 1 and 12,000 characters.')
     if '__PRIVATE_' in original or '[[PRIVATE_' in original:
@@ -64,8 +64,26 @@ def prepare(original, vault, history, progress, local_call=None):
     candidate = copy.deepcopy(vault)
     known = [{'text': value, 'kind': candidate.kinds[ref]}
              for ref, value in candidate.values.items() if re.search(re.escape(value), original, re.I)]
+    # Persistent remembered terms the user has flagged before: match whole-word,
+    # case-insensitive, and only those actually present in this message. Skip any
+    # the vault already covers so the same value is not queued twice.
+    known_texts = {entry['text'].casefold() for entry in known}
+    boundary_terms = []
+    for item in (glossary or ()):
+        if not isinstance(item, dict):
+            continue
+        text_value = (item.get('text') or '').strip()
+        kind = item.get('kind')
+        if not text_value or kind not in detector.KINDS or text_value.casefold() in known_texts:
+            continue
+        if re.search(r'(?<!\w)' + re.escape(text_value) + r'(?!\w)', original, re.I):
+            known.append({'text': text_value, 'kind': kind})
+            known_texts.add(text_value.casefold())
+            boundary_terms.append(text_value)
     kwargs = {'local_call': local_call} if local_call else {}
-    redacted = detector.redact_text(original, candidate, known=known, on_progress=progress, **kwargs)
+    redacted = detector.redact_text(original, candidate, known=known,
+                                    word_boundary_terms=boundary_terms,
+                                    on_progress=progress, **kwargs)
     redacted = NATIVE_REF.sub(lambda m: wire_ref(m.group()), mask_known(redacted, candidate))
     # Keep a separate cloud transcript. Restored assistant output never enters it.
     cloud_history = [{'role': item['role'], 'content': NATIVE_REF.sub(lambda m: wire_ref(m.group()), mask_known(item['content'], candidate))}

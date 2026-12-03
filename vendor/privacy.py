@@ -383,7 +383,7 @@ def reextract_span(span_text, local_call, model, on_progress=None):
 
 def redact_text(text, vault, known=(), model=None, local_call=ollama_json,
                 public_terms=(), on_progress=None, final_transform=None,
-                protected_markers=()):
+                protected_markers=(), word_boundary_terms=()):
     if not isinstance(text, str) or len(text) > 12000 or '__PRIVATE_' in text:
         raise Blocked('Input too large or contains reserved reference syntax.')
     entities = list(known)
@@ -392,16 +392,39 @@ def redact_text(text, vault, known=(), model=None, local_call=ollama_json,
         # first stops the email pattern carving a marker out of its middle,
         # which leaves the model no valid span to return.
         ('SECRET', r'[a-zA-Z][\w+.-]*://[^\s:@/]+:[^\s@/]+@[^\s\'"<>]+'),
-        ('URL', r'https?://[^\s<>"\']+'),
+        ('URL', r'(?i)\b(?:https?|ftp)://[^\s<>"\']+'),
+        ('URL', r'(?i)\bwww\.[^\s<>"\']+'),
+        # Absolute host paths can identify the workstation or user. Keep
+        # relative evidence locators (src/..., app.apk!/..., ./..., ../...)
+        # intact: they are useful in APK and source findings and carry no host
+        # identity by themselves.
+        ('PATH', r'(?i)(?<=")[A-Z]:[\\/][^"\n]+(?=")'),
+        ('PATH', r"(?i)(?<=')[A-Z]:[\\/][^'\n]+(?=')"),
+        ('PATH', r'(?i)(?<![\w])[A-Z]:[\\/][^\s<>"\x27,;]+'),
+        ('PATH', r'(?<=")\\\\[^"\n]+(?=")'),
+        ('PATH', r"(?<=')\\\\[^'\n]+(?=')"),
+        ('PATH', r'(?<![\w\\])\\\\[^\\/\s<>"\x27,;]+[\\/][^\s<>"\x27,;]+'),
         ('PATH', r'(?<=")/[^"\n]+(?=")'),
         ('PATH', r"(?<=')/[^'\n]+(?=')"),
-        ('PATH', r'(?<![\w:/])/(?:[^\s<>"\x27,;]+)'),
+        ('PATH', r'(?<![\w/!.-])/(?:[^\s<>"\x27,;]+)'),
+        ('PATH', r'(?<![\w/.-])~[\\/][^\s<>"\x27,;]+'),
         ('EMAIL', r'[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}'),
+        # Reverse-domain application/package identifiers reveal the client or
+        # product even when no natural-language name is present. Match them as
+        # standalone dotted identifiers. When one is also a filename, conceal
+        # only the identifier and retain its evidence suffix (.apk, .java, etc.).
+        ('CLIENT', r'(?i)\b(?:com|org|net|edu|gov|mil|int|io|co|[a-z]{2})'
+                   r'(?:\.[a-z][a-z0-9_]*)+\.'
+                   r'(?!(?:apk|aab|jar|java|kt|smali|xml|json)\b)[a-z][a-z0-9_]*\b'),
         # A JWT, whole or just its header: "eyJ" is base64 for '{"', so nothing
         # else starts that way. Catch it by rule rather than hope a model does.
-        ('SECRET', r'\beyJ[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]+){0,2}'),
-        ('SECRET', r'(?i)\bbearer\s+([A-Za-z0-9._~+/=-]{8,})'),
-        ('SECRET', r'(?i)(?:password|passphrase|passwd|pwd|secret|token|api[_ -]?key)\s*(?:[:=]|\bis\b|\bwas\b)\s*(?:"([^"]+)"|\x27([^\x27]+)\x27|([^\s,;]+))'),
+        ('SECRET', r'\beyJ[A-Za-z0-9_-]{5,}(?:\.[A-Za-z0-9_-]*){0,2}'),
+        ('SECRET', r'(?i)\bbearer\s+([A-Za-z0-9._~+/=-]{4,})'),
+        ('SECRET', r'(?i)(?:password|passphrase|passwd|pwd|secret|token|api[_ -]?key)'
+                   r'\s*(?:[:=]|\bis\b|\bwas\b)\s*'
+                   r'(?:"([^"\r\n]+)"|\x27([^\x27\r\n]+)\x27|'
+                   r'\u201c([^\u201d\r\n]+)\u201d|\u2018([^\u2019\r\n]+)\u2019|'
+                   r'`([^`\r\n]+)`|([^\s,;]+))'),
         # Engagement introductions strongly identify the commissioning client,
         # including company names that have no legal suffix.
         ('CLIENT', r'(?m)(?:^|(?<=[.!?])\s)([A-Z][\w&\x27.-]*'
@@ -416,25 +439,34 @@ def redact_text(text, vault, known=(), model=None, local_call=ollama_json,
         # a named client system; a role label on its own remains public.
         ('CLIENT', r'\b([A-Z][\w&\x27.-]*(?:\s+[A-Z][\w&\x27.-]*){0,4})'
                    r'(?=\s+(?:web\s+)?(?:application|app|portal|platform|system|service)\b)'),
-        # In a title such as "M5: Acme Research Portal Allows...", the portal
-        # name includes the descriptor itself. Recognise that bounded shape
-        # locally so the model can keep treating the surrounding title as public.
-        ('CLIENT', r'\b([A-Z][\w&\x27.-]*(?:\s+[A-Z][\w&\x27.-]*){0,4}\s+'
-                   r'(?:Application|App|Portal|Platform|System|Service))'
-                   r'(?=\s+(?i:allows?|provides?|exposes?|enables?|supports?|contains?|'
-                   r'lets?|is|was|has|can)\b|[.:,;]|$)'),
+        # A capitalised multi-word name ending in a system/product descriptor is
+        # a named client system ("Helix Billing System", "Vega Payment Gateway",
+        # "Aurora Patient Portal"). Matched by shape alone, with no trailing-verb
+        # requirement, so it does not depend on the model catching it. "Server"
+        # and "Control" are deliberately excluded from the descriptor set so
+        # public product and vulnerability names ("Apache HTTP Server", "Broken
+        # Access Control") stay untouched. A leading article/determiner/
+        # possessive is skipped so the determiner is left out of the masked
+        # value and the rule re-anchors on the name itself.
+        ('CLIENT', r'\b(?!(?i:the|a|an|this|that|these|those|our|your|their|its|his|her|my)\s)'
+                   r'([A-Z][\w&\x27.-]*(?:\s+[A-Z][\w&\x27.-]*){0,4}\s+'
+                   r'(?:Gateway|Platform|Portal|Pipeline|Engine|Dashboard|Console|'
+                   r'Suite|Hub|Datastore|Warehouse|Exchange|Ledger|Registry|'
+                   r'System|Service|App|Application))\b'),
         # A title/honorific before a capitalised word is almost always a
         # specific person. High precision, so it leads the name rules.
         ('PERSON', r'\b(?:Mr|Mrs|Ms|Miss|Mx|Dr|Prof|Professor|Sir|Dame|Lord|Lady)\.?\s+'
                    r'[A-Z][\w\x27.-]*(?:\s+[A-Z][\w\x27.-]*){0,2}'),
-        # Two or more consecutive capitalised words: a personal name or
-        # other proper noun. gemma4 misses common names such as "John
-        # Smith", so the name shape is redacted by rule rather than left
-        # to the model. Placed last so an earlier CLIENT match keeps its
-        # kind on the same span; the stopword guard drops a lone function
-        # word, and PERSON_SEQUENCE_RE refuses to begin on a greeting or
-        # sentence-opening word so "Hi Margaret Ellsworth" hides only the name.
-        ('PERSON', PERSON_SEQUENCE_RE),
+        # A broad "two or more consecutive capitalised words" PERSON rule used
+        # to live here, but it swept up Title-Case technical phrases common in
+        # security work ("Apache HTTP Server", "Broken Access Control", "Enable
+        # MFA"), which matters for pentest reports and tickets. Benchmarking
+        # showed qwen2.5-coder reliably catches ordinary personal names on its
+        # own (Aaron Keller, Priya Nair, John Smith, Margaret Ellsworth), so
+        # generic multi-word names are now left to the model. The high-precision
+        # honorific PERSON rule above and the CLIENT system-name rule stay as the
+        # deterministic backstops; PERSON_SEQUENCE_RE remains defined so the rule
+        # can be reinstated without the collateral over-redaction if ever needed.
     ]:
         for match in re.finditer(pattern, text):
             value = next((g for g in match.groups() if g is not None), match.group())
@@ -448,6 +480,17 @@ def redact_text(text, vault, known=(), model=None, local_call=ollama_json,
         return entity_status(entity, text) == 'valid'
     if not all(valid_entity(entity) for entity in entities):
         raise Blocked('Invalid locally supplied entity.')
+    # Some supplied terms (persistent "remembered" glossary entries) must match
+    # only as whole words, so a short client label never masks a fragment inside
+    # an unrelated word ("Ace" must not hit the "ace" in "spacer"). Detector- and
+    # vault-sourced values keep substring matching, which suits emails, URLs and
+    # paths that do not sit on word boundaries.
+    boundary_terms = {term.casefold() for term in word_boundary_terms}
+    def match_pattern(value):
+        pattern = re.escape(value)
+        if value.casefold() in boundary_terms:
+            pattern = r'(?<!\w)' + pattern + r'(?!\w)'
+        return pattern
     # Obvious paths, URLs, emails and labeled secrets are already covered. Hide them
     # before asking the model so it cannot paraphrase a name embedded in a path.
     local_text = text
@@ -456,7 +499,7 @@ def redact_text(text, vault, known=(), model=None, local_call=ollama_json,
     for index, entity in enumerate(sorted(entities, key=lambda e: -len(e['text']))):
         marker = 'OPAQUELOCALREFERENCE' + marker_namespace + 'X' + str(index) + 'END'
         model_markers.add(marker)
-        local_text = re.sub(re.escape(entity['text']), marker,
+        local_text = re.sub(match_pattern(entity['text']), marker,
                             local_text, flags=re.IGNORECASE)
     messages = [
         {'role': 'system', 'content': detector_prompt() + ' JSON schema: ' + json.dumps(ENTITY_SCHEMA)},
@@ -523,7 +566,7 @@ def redact_text(text, vault, known=(), model=None, local_call=ollama_json,
     spans = []
     title_spans = finding_title_spans(text)
     for entity in entities:
-        for match in re.finditer(re.escape(entity['text']), text, flags=re.IGNORECASE):
+        for match in re.finditer(match_pattern(entity['text']), text, flags=re.IGNORECASE):
             # Preserve marker spans even if an extraction crosses a marker or
             # contains just part of it. Real private text on either side still
             # gets reviewed and concealed; it must not be discarded wholesale.

@@ -7,6 +7,9 @@ __pycache__/
 # Copy config.example.json to config.json and edit it.
 config.json
 
+# Remembered terms the user has flagged (real client names). Never commit.
+glossary.json
+
 # Test and development output
 node_modules/
 artifacts/

@@ -18,7 +18,7 @@
   </aside>
   <main>
     <header><div class="model">Privacy Aware Chat <span>with ChatGPT</span></div><div class="toggles"><label class="toggle"><input id="review-toggle" type="checkbox"><span class="switch"></span> Review before sending</label><label class="toggle"><input id="compare-toggle" type="checkbox"><span class="switch"></span> Side by side</label></div></header>
-    <section id="connection" class="connection" aria-live="polite"><span class="connection-dot"></span><span id="connection-text">Checking browser companion…</span><button id="setup-button" class="text-button">Setup</button></section>
+    <section id="connection" class="connection" aria-live="polite"><span class="connection-dot"></span><span id="connection-text">Checking Chrome extension…</span><button id="setup-button" class="text-button">Setup</button></section>
     <div id="scroll-area" class="scroll-area">
       <section id="welcome" class="welcome"><div class="welcome-icon">◈</div><h1>Got a question?</h1></section>
       <section id="messages" class="messages" aria-label="Chat messages" aria-live="polite"></section>
@@ -39,6 +39,10 @@
     <label class="checkbox"><input id="ai-remote" type="checkbox"> Allow a model outside this network<small>Your text reaches that host before it is filtered. ChatGPT still only receives the filtered version.</small></label>
     <div class="field"><label for="ai-token">Access token <span id="token-state"></span></label><input id="ai-token" type="password" autocomplete="off" placeholder="Leave blank to keep the saved token"><small>Sent as an Authorization header to the model only, and stored in <code id="config-path">config.json</code> on this machine.</small></div>
     <div class="settings-actions"><button id="save-settings" class="primary">Save</button><button id="test-settings">Test connection</button><button id="clear-token" class="text-button">Remove token</button></div>
+    <h3>Remembered terms</h3>
+    <p class="setup-note">Anything you flag in Review is remembered here and hidden automatically in every future message — whole word, any capitalisation. Tick any you no longer want hidden, then Remove.</p>
+    <div id="glossary-list" class="glossary-list" aria-live="polite"></div>
+    <div class="settings-actions"><button id="glossary-remove" class="text-button" disabled>Remove selected</button></div>
     <p id="settings-status" class="settings-status" aria-live="polite"></p>
   </dialog>
   <script src="/static/app.js" defer></script>
