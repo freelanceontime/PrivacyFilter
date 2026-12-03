@@ -1,7 +1,11 @@
 'use strict';
+importScripts('providers.js');
+const P = globalThis.PrivacyChatProviders;
 const LOCAL = 'http://127.0.0.1:8787';
 const PREFIX = 'job:';
-const COMPANION_TAB = 'companion-tab';
+// One remembered tab per provider, so switching services does not discard the
+// tab the other one was using.
+const companionKey = id => 'companion-tab:' + id;
 const launching = new Set();
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 // A final reply or error must reach the local page. The page's content script
@@ -16,24 +20,27 @@ const sendLocal = async (tabId, message) => {
   return false;
 };
 const jobKey = id => PREFIX + id;
-async function selectChatGPTTab() {
-  const saved = (await chrome.storage.session.get(COMPANION_TAB))[COMPANION_TAB];
+const providerOf = tab => P.providerForUrl(tab?.url);
+const tabsFor = provider => chrome.tabs.query({url: provider.origins});
+async function selectChatTab(provider) {
+  const key = companionKey(provider.id);
+  const saved = (await chrome.storage.session.get(key))[key];
   if (Number.isInteger(saved)) {
     const tab = await chrome.tabs.get(saved).catch(() => null);
-    if (tab?.url?.startsWith('https://chatgpt.com/')) {
+    if (providerOf(tab)?.id === provider.id) {
       const state = await chrome.tabs.sendMessage(tab.id,{type:'inspect'}).catch(() => null);
       if (!state?.fresh) {
-        await chrome.tabs.update(tab.id,{url:'https://chatgpt.com/',active:false});
+        await chrome.tabs.update(tab.id,{url:provider.newChat,active:false});
         return {tab,probe:false};
       }
       return {tab,probe:true};
     }
   }
-  const tabs = await chrome.tabs.query({url:'https://chatgpt.com/*'});
+  const tabs = await tabsFor(provider);
   for (const tab of tabs.sort((a,b) => Number(a.active) - Number(b.active))) {
     const state = await chrome.tabs.sendMessage(tab.id,{type:'inspect'}).catch(() => null);
     if (state?.ready && state.fresh) {
-      await chrome.storage.session.set({[COMPANION_TAB]:tab.id});
+      await chrome.storage.session.set({[key]:tab.id});
       return {tab,probe:true};
     }
     // Recover a filtered payload left in an otherwise empty composer by an
@@ -41,21 +48,21 @@ async function selectChatGPTTab() {
     if (state?.ready && state.ownDraft) {
       const cleared = await chrome.tabs.sendMessage(tab.id,{type:'clear-own-draft'}).catch(() => null);
       if (cleared?.ok) {
-        await chrome.storage.session.set({[COMPANION_TAB]:tab.id});
+        await chrome.storage.session.set({[key]:tab.id});
         return {tab,probe:true};
       }
     }
   }
-  // If every open ChatGPT tab contains a conversation, reuse one by
+  // If every open tab for this service holds a conversation, reuse one by
   // navigating it to a fresh composer instead of adding another tab.
   if (tabs.length) {
     const tab = tabs.sort((a,b) => Number(a.active) - Number(b.active))[0];
-    await chrome.storage.session.set({[COMPANION_TAB]:tab.id});
-    await chrome.tabs.update(tab.id,{url:'https://chatgpt.com/',active:false});
+    await chrome.storage.session.set({[key]:tab.id});
+    await chrome.tabs.update(tab.id,{url:provider.newChat,active:false});
     return {tab,probe:false};
   }
-  const tab = await chrome.tabs.create({url:'https://chatgpt.com/',active:false});
-  await chrome.storage.session.set({[COMPANION_TAB]:tab.id});
+  const tab = await chrome.tabs.create({url:provider.newChat,active:false});
+  await chrome.storage.session.set({[key]:tab.id});
   return {tab,probe:false};
 }
 async function finish(id, message) {
@@ -67,18 +74,24 @@ async function finish(id, message) {
   }
   await chrome.storage.session.remove(key);
   await chrome.alarms.clear(key);
-  // Leave the ChatGPT tab available for inspection; never close a user's tab.
+  // Leave the chat tab available for inspection; never close a user's tab.
 }
+// A composer only exists once the account is signed in, so its presence is the
+// honest signal for "this service is ready", not merely an open tab. Reported
+// per provider so the page can show the state of the one that is selected.
 async function chatStatus() {
-  // A composer only exists once the account is signed in, so its presence is
-  // the honest signal for "ChatGPT is ready", not merely an open tab.
-  const tabs = await chrome.tabs.query({url:'https://chatgpt.com/*'});
-  let signedIn = false;
-  for (const tab of tabs) {
-    const state = await chrome.tabs.sendMessage(tab.id,{type:'inspect'}).catch(() => null);
-    if (state?.ready) { signedIn = true; break; }
+  const providers = {};
+  for (const provider of P.PROVIDERS) {
+    const tabs = await tabsFor(provider);
+    let signedIn = false;
+    for (const tab of tabs) {
+      const state = await chrome.tabs.sendMessage(tab.id,{type:'inspect'}).catch(() => null);
+      if (state?.ready) { signedIn = true; break; }
+    }
+    providers[provider.id] = {tabs:tabs.length, signedIn};
   }
-  return {tabs:tabs.length, signedIn, version:chrome.runtime.getManifest().version};
+  return {providers, version:chrome.runtime.getManifest().version,
+    known:P.PROVIDERS.map(({id, label, newChat}) => ({id, label, newChat}))};
 }
 chrome.runtime.onMessage.addListener((message, sender, respond) => {
   (async () => {
@@ -88,26 +101,29 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
       if (message.type === 'cancel') {
         const key = jobKey(message.id); const job = (await chrome.storage.session.get(key))[key];
         if (job?.localTab === sender.tab.id) {
+          const label = P.providerById(job.provider)?.label || 'the chat service';
           await chrome.tabs.sendMessage(job.chatTab, {type:'cancel',id:message.id}).catch(() => {});
-          await finish(message.id,{type:'error',message:'Message cancelled. Anything already submitted remains in ChatGPT.'});
+          await finish(message.id,{type:'error',message:`Message cancelled. Anything already submitted remains in ${label}.`});
         }
         return;
       }
       if (message.type !== 'send' || typeof message.text !== 'string' || message.text.length > 100000) throw new Error('Invalid filtered message.');
+      const provider = P.providerById(message.provider) || P.providerById(P.DEFAULT_ID);
+      if (!provider) throw new Error('Unknown chat service.');
       const key = jobKey(message.id);
       if ((await chrome.storage.session.get(key))[key]) return;
       // The payload contains its redacted history, so reuse an existing empty
-      // ChatGPT composer whenever one is already open.
-      const selected = await selectChatGPTTab();
+      // composer whenever one is already open.
+      const selected = await selectChatTab(provider);
       const tab = selected.tab;
-      await chrome.storage.session.set({[key]:{id:message.id,localTab:sender.tab.id,chatTab:tab.id,text:message.text,started:Date.now(),launched:false}});
+      await chrome.storage.session.set({[key]:{id:message.id,provider:provider.id,localTab:sender.tab.id,chatTab:tab.id,text:message.text,started:Date.now(),launched:false}});
       await chrome.alarms.create(key,{when:Date.now()+5*60*1000});
-      await sendLocal(sender.tab.id,{type:'progress',id:message.id,message:'Opening a fresh ChatGPT conversation…'});
+      await sendLocal(sender.tab.id,{type:'progress',id:message.id,message:`Opening a fresh ${provider.label} conversation…`});
       if (selected.probe) await chrome.tabs.sendMessage(tab.id,{type:'probe'}).catch(() => {});
       // A reloaded tab announces itself, but that can happen before this job is
       // stored, so keep nudging the tab until the job is actually launched.
       else nudge(tab.id,key);
-    } else if (sender.url?.startsWith('https://chatgpt.com/') && sender.frameId === 0) {
+    } else if (providerOf(sender.tab) && sender.frameId === 0) {
       if (message.type === 'chat-ready') { await launch(sender.tab.id); return; }
       if (message.type === 'wake') { await wake(sender.tab.id); return; }
       const job = (await chrome.storage.session.get(jobKey(message.id)))[jobKey(message.id)];
@@ -119,7 +135,7 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
       if (message.type === 'progress') await sendLocal(job.localTab,{type:'progress',id:message.id,message:message.message});
     }
   })().then(result => respond({ok:true, ...(result || {})}),
-            () => respond({error:'Could not connect to the ChatGPT tab. Check your sign-in and extension permissions.'}));
+            () => respond({error:'Could not connect to the chat tab. Check your sign-in and extension permissions.'}));
   return true;
 });
 async function nudge(tabId, key) {
@@ -150,8 +166,8 @@ async function launch(tabId) {
   try { await launchOnce(tabId); } finally { launching.delete(tabId); }
 }
 async function focusChat(key, job) {
-  // ChatGPT's own rendering runs on requestAnimationFrame, which Chrome
-  // suspends in a hidden tab, so the page cannot submit or stream while it is
+  // Page rendering runs on requestAnimationFrame, which Chrome suspends in a
+  // hidden tab, so the page cannot submit or stream while it is
   // in the background. Hold it in front for the job and remember where to
   // return the user afterwards.
   const tab = await chrome.tabs.get(job.chatTab).catch(() => null);
@@ -164,7 +180,7 @@ async function focusChat(key, job) {
   await chrome.tabs.update(tab.id,{active:true}).catch(() => {});
 }
 async function restoreTab(job) {
-  // Only if the user is still looking at the ChatGPT tab we brought forward.
+  // Only if the user is still looking at the chat tab we brought forward.
   if (!Number.isInteger(job.restoreTab)) return;
   const chat = await chrome.tabs.get(job.chatTab).catch(() => null);
   if (chat && !chat.active) return;
@@ -177,28 +193,38 @@ async function launchOnce(tabId) {
   const [key,job] = entry;
   await chrome.storage.session.set({[key]:{...job,launched:true}});
   await focusChat(key, job);
+  const label = P.providerById(job.provider)?.label || 'The chat service';
   try {
     await chrome.tabs.sendMessage(tabId,{type:'run',id:job.id,text:job.text});
     // Don't retain even redacted prompt bodies after delivery to the page.
     const current = (await chrome.storage.session.get(key))[key];
     if (current) { delete current.text; await chrome.storage.session.set({[key]:current}); }
   } catch {
-    await finish(job.id,{type:'error',message:'ChatGPT could not be opened. Sign in on chatgpt.com and try again.'});
+    await finish(job.id,{type:'error',message:`${label} could not be opened. Sign in to it in this browser and try again.`});
   }
 }
 chrome.tabs.onRemoved.addListener(async tabId => {
-  const companion = (await chrome.storage.session.get(COMPANION_TAB))[COMPANION_TAB];
-  if (companion === tabId) await chrome.storage.session.remove(COMPANION_TAB);
+  for (const provider of P.PROVIDERS) {
+    const key = companionKey(provider.id);
+    if ((await chrome.storage.session.get(key))[key] === tabId) await chrome.storage.session.remove(key);
+  }
   const jobs = await chrome.storage.session.get(null);
   for (const [key,job] of Object.entries(jobs)) {
     if (!key.startsWith(PREFIX)) continue;
-    if (job.chatTab === tabId) await finish(job.id,{type:'error',message:'The ChatGPT tab was closed before its reply arrived.'});
-    else if (job.localTab === tabId) {
+    if (job.chatTab === tabId) {
+      const label = P.providerById(job.provider)?.label || 'chat';
+      await finish(job.id,{type:'error',message:`The ${label} tab was closed before its reply arrived.`});
+    } else if (job.localTab === tabId) {
       await chrome.tabs.sendMessage(job.chatTab,{type:'cancel',id:job.id}).catch(() => {});
       await chrome.storage.session.remove(key); await chrome.alarms.clear(key);
     }
   }
 });
 chrome.alarms.onAlarm.addListener(alarm => {
-  if (alarm.name.startsWith(PREFIX)) finish(alarm.name.slice(PREFIX.length),{type:'error',message:'ChatGPT took too long. Inspect its tab for a sign-in, limit, or unfinished reply.'});
+  if (!alarm.name.startsWith(PREFIX)) return;
+  chrome.storage.session.get(alarm.name).then(stored => {
+    const label = P.providerById(stored[alarm.name]?.provider)?.label || 'The chat service';
+    finish(alarm.name.slice(PREFIX.length),
+      {type:'error',message:`${label} took too long. Inspect its tab for a sign-in, limit, or unfinished reply.`});
+  });
 });

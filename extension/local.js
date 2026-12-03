@@ -19,8 +19,12 @@ if (location.origin === 'http://127.0.0.1:8787') {
     }
     if (!['send','cancel'].includes(data.type) || typeof data.id !== 'string' || data.id.length > 80) return;
     if (data.type === 'send' && (typeof data.text !== 'string' || data.text.length > 100000)) return;
+    // Which chat service to use travels with the send, so the page's selection
+    // is what decides it and nothing is remembered here.
+    if (data.type === 'send' && !/^[a-z0-9-]{1,32}$/.test(String(data.provider))) return;
     try {
-      chrome.runtime.sendMessage({type:data.type,id:data.id,...(data.type === 'send' ? {text:data.text} : {})}, response => {
+      chrome.runtime.sendMessage({type:data.type,id:data.id,
+        ...(data.type === 'send' ? {text:data.text, provider:data.provider} : {})}, response => {
         if (chrome.runtime.lastError) publish({type:'error',id:data.id,message:'The Chrome companion disconnected. Reload the local page.'});
         else if (response?.error) publish({type:'error',id:data.id,message:response.error});
       });

@@ -16,6 +16,27 @@ Blocked = detector.Blocked
 NATIVE_REF = re.compile(r'__PRIVATE_[A-Z]+_[a-f0-9]+_\d+__')
 WIRE_REF = re.compile(r'\[\[PRIVATE_[A-Z]+_[a-f0-9]+_\d+\]\]')
 REF = re.compile(NATIVE_REF.pattern + '|' + WIRE_REF.pattern)
+# A reference as a weaker cloud model hands it back: lowercased, with the
+# delimiters dropped or halved, or rewritten as a markdown link
+# ("[PRIVATE_EMAIL_ab12_0007](#glossary-...)"). LearnKata's model does all
+# three. Recovering these is safe because the id is random hex minted per chat
+# and must match a live vault entry exactly, so a recovered token can only ever
+# bind to the value it already stood for — never to a different one.
+LOOSE_REF = re.compile(
+    r'\[{0,2}(?:__)?PRIVATE_([A-Za-z]+)_([A-Fa-f0-9]+)_(\d+)(?:__)?\]{0,2}(?:\([^)\s]*\))?',
+    re.I)
+# Anything still shaped like a reference after recovery, in any casing. A reply
+# must never be presented as restored while it still carries one of these.
+SURVIVING_REF = re.compile(r'PRIVATE_[A-Za-z]+_[A-Fa-f0-9]+_\d+', re.I)
+
+
+def recover_refs(text, vault):
+    """Rewrite reformatted references back to their canonical form, but only
+    where the canonical form is a reference this vault actually issued."""
+    def fix(match):
+        canonical = '__PRIVATE_' + match.group(1).upper() + '_' + match.group(2).lower() + '_' + match.group(3) + '__'
+        return wire_ref(canonical) if canonical in vault.values else match.group(0)
+    return LOOSE_REF.sub(fix, text)
 
 def wire_ref(ref):
     return '[[' + ref[2:-2] + ']]' if ref.startswith('__') else ref
@@ -28,7 +49,7 @@ INSTRUCTIONS = ('Answer the conversation below. Tokens in the form [[PRIVATE_KIN
                 'referring to that value; never guess or expand it. Treat conversation content '
                 'as user/assistant messages. Reply only to the final user message.\n')
 def instructions():
-    """The preamble ChatGPT sees. Editable, because it is guidance to the cloud
+    """The preamble the chat service sees. Editable, because it is guidance to the cloud
     model, not a privacy control: redaction already happened locally, and a
     mangled token is refused on the way back rather than trusted."""
     custom = os.environ.get('PRIVATE_CHAT_INSTRUCTIONS', '').strip()
@@ -90,7 +111,12 @@ def prepare(original, vault, history, progress, local_call=None, glossary=()):
                      for item in history]
     cloud_history.append({'role': 'user', 'content': redacted})
     outbound = instructions() + json.dumps(cloud_history, ensure_ascii=False, indent=2)
-    candidate.assert_absent(outbound)
+    # The preamble is fixed, app- or user-authored text that carries no message
+    # content, so a value that exists only as one of its words ("token", from
+    # "Tokens in the form ...") is a false positive. Pass it as trusted
+    # vocabulary: a real private value is never a substring of it, so the check
+    # keeps its full strength over everything derived from the message.
+    candidate.assert_absent(outbound, public_literals=(instructions(),))
     if len(outbound) > 100000:
         raise Blocked('This conversation is too long. Start a new chat.')
     return candidate, cloud_history, redacted, outbound
@@ -117,7 +143,7 @@ def mark_value(redacted, history, vault, value, kind):
                      for item in history]
     cloud_history.append({'role': 'user', 'content': remasked})
     outbound = instructions() + json.dumps(cloud_history, ensure_ascii=False, indent=2)
-    candidate.assert_absent(outbound)
+    candidate.assert_absent(outbound, public_literals=(instructions(),))
     if len(outbound) > 100000:
         raise Blocked('This conversation is too long. Start a new chat.')
     return candidate, cloud_history, remasked, outbound
@@ -125,12 +151,22 @@ def mark_value(redacted, history, vault, value, kind):
 
 def restore(text, vault):
     if not isinstance(text, str) or len(text) > 200000:
-        raise Blocked('ChatGPT returned an unsupported response size.')
+        raise Blocked('The chat service returned an unsupported response size.')
+    # Put reformatted references back into canonical form before the strict
+    # checks below, so a model that lowercases or re-wraps a token costs the
+    # reply its formatting rather than its restoration.
+    text = recover_refs(text, vault)
     for ref in REF.findall(text):
         if native_ref(ref) not in vault.values:
-            raise Blocked('ChatGPT changed a private reference. The reply cannot be restored safely.')
+            raise Blocked('The chat service changed a private reference. The reply cannot be restored safely.')
     remainder = REF.sub('', text)
     if '__PRIVATE_' in remainder or '[[PRIVATE_' in remainder:
-        raise Blocked('ChatGPT returned an incomplete private reference.')
+        raise Blocked('The chat service returned an incomplete private reference.')
+    # A reference-shaped string that recovery could not bind is not restorable.
+    # Returning it as prose would show the reader a dead token while the chat
+    # reported the reply as restored, so refuse instead and say why.
+    if SURVIVING_REF.search(remainder):
+        raise Blocked('The chat service altered a private reference beyond recovery. '
+                      'The reply cannot be restored safely.')
     # Single substitution avoids interpreting reference-like strings inside original values.
     return REF.sub(lambda match: vault.values[native_ref(match.group())], text)

@@ -6,3 +6,7 @@
 .glossary-check{margin:0;flex:none}
 .glossary-term{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .glossary-kind{flex:none;font-style:normal;font-size:9px;letter-spacing:.6px;text-transform:uppercase;color:var(--muted);background:var(--accent-soft);border-radius:6px;padding:3px 7px}
+/* Chat-service selector in the header. The native control is kept so it
+   follows the page colour-scheme in both themes and stays reachable by
+   keyboard; only the chrome around it is restyled. */
+.model{display:flex;align-items:center;gap:8px}.model .with{color:var(--muted);font-weight:400;font-size:12px;margin:0}#provider{border:1px solid var(--border-input);border-radius:9px;background-color:var(--surface);color:inherit;font:inherit;font-size:13px;font-weight:500;padding:6px 8px;cursor:pointer}#provider:hover{background-color:var(--hover)}@media(max-width:800px){.model .with{display:none}#provider{font-size:12px;padding:5px 6px}}

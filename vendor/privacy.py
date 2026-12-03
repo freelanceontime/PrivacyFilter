@@ -277,6 +277,31 @@ STOPWORDS = frozenset({
 })
 
 
+# Bare credential nouns. A model asked for secrets will sometimes return the
+# label beside the value ("token" from "a bearer token recorded as ...") instead
+# of, or as well as, the value itself. Hiding one masks the word everywhere it
+# appears, which corrupts the prose the user asked about and, when the word also
+# occurs in the fixed instruction preamble, makes the message unsendable: the
+# final absence check finds it there and refuses. A password whose value really
+# is the word "password" is not worth masking every mention of the word for.
+CREDENTIAL_LABELS = frozenset({
+    'token', 'tokens', 'password', 'passwords', 'passphrase', 'passphrases',
+    'secret', 'secrets', 'key', 'keys', 'api key', 'api keys', 'apikey', 'api_key',
+    'credential', 'credentials', 'username', 'usernames', 'user name', 'login',
+    'logins', 'auth', 'authorization', 'authorisation', 'authentication',
+    'bearer', 'cookie', 'cookies', 'session', 'account', 'accounts',
+})
+
+
+STRIP_QUOTES = '`"' + chr(39)
+
+
+def is_credential_label(entity):
+    return (isinstance(entity, dict) and entity.get('kind') in ('SECRET', 'VALUE')
+            and isinstance(entity.get('text'), str)
+            and entity['text'].strip().strip(STRIP_QUOTES).casefold() in CREDENTIAL_LABELS)
+
+
 def is_stopword_label(entity):
     return (isinstance(entity, dict) and entity.get('kind') in ('CLIENT', 'PROJECT', 'SCOPE', 'VALUE')
             and isinstance(entity.get('text'), str)
@@ -474,7 +499,7 @@ def redact_text(text, vault, known=(), model=None, local_call=ollama_json,
             # ("The" before "portal"). Dropping it keeps articles out of the
             # vault, which Review cannot undo once a value is masked.
             entity = {'text': value, 'kind': kind}
-            if not is_stopword_label(entity):
+            if not is_stopword_label(entity) and not is_credential_label(entity):
                 entities.append(entity)
     def valid_entity(entity):
         return entity_status(entity, text) == 'valid'
@@ -552,7 +577,8 @@ def redact_text(text, vault, known=(), model=None, local_call=ollama_json,
                 public = {term.casefold() for term in public_terms}
                 entities.extend(e for e in accepted
                                 if e['text'].casefold() not in public
-                                and not is_public_role_label(e) and not is_stopword_label(e))
+                                and not is_public_role_label(e) and not is_stopword_label(e)
+                                and not is_credential_label(e))
                 break
         if attempt:
             raise Blocked('Invalid or hallucinated local entity after retry; cloud request blocked.')

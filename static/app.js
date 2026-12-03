@@ -30,6 +30,65 @@ let defaultInstructions = '';
 let defaultDetector = '';
 let modelReason = '';
 const MAX_MESSAGE_LENGTH = 12000;
+
+// Which chat service the filtered message is sent to. The companion owns the
+// real registry (extension/providers.js) and reports it in every status reply;
+// this list only keeps the selector populated before the companion answers, and
+// is replaced by the companion's own list as soon as it does.
+const FALLBACK_PROVIDERS = [
+  {id: 'chatgpt', label: 'ChatGPT', newChat: 'https://chatgpt.com/'},
+  {id: 'gemini', label: 'Gemini', newChat: 'https://gemini.google.com/app'},
+  {id: 'copilot', label: 'Copilot', newChat: 'https://copilot.com/chat'},
+  {id: 'learnkata', label: 'LearnKata', newChat: 'https://learnkata.ai/chat'},
+  {id: 'claude', label: 'Claude', newChat: 'https://claude.ai/new'}
+];
+let providers = FALLBACK_PROVIDERS;
+let providerStatus = {};
+function storedProvider() {
+  try { return localStorage.getItem('provider') || FALLBACK_PROVIDERS[0].id; }
+  catch { return FALLBACK_PROVIDERS[0].id; }
+}
+let providerId = storedProvider();
+const providerOf = id => providers.find(entry => entry.id === id) || providers[0];
+const activeProvider = () => providerOf(providerId);
+const providerLabel = () => activeProvider()?.label || 'the chat service';
+// Every provider-dependent string in the page is written once in the markup as
+// a {provider} template, so switching service relabels the whole page and no
+// service name is hard-coded in the logic.
+function applyProviderText() {
+  const label = providerLabel();
+  for (const element of document.querySelectorAll('[data-ptpl]')) {
+    element.textContent = element.dataset.ptpl
+      .replace(/\{provider\}/g, label)
+      .replace(/\{PROVIDER\}/g, label.toUpperCase());
+  }
+  const home = activeProvider()?.newChat;
+  if (home) for (const id of ['manual-link', 'setup-link']) { const link = $(id); if (link) link.href = home; }
+  document.title = `Privacy Chat \u2014 ${label}`;
+}
+function fillProviderSelect() {
+  const select = $('provider');
+  const signature = providers.map(entry => entry.id + ':' + entry.label).join('|');
+  if (select.dataset.signature !== signature) {
+    select.dataset.signature = signature;
+    select.replaceChildren();
+    for (const entry of providers) {
+      const option = document.createElement('option');
+      option.value = entry.id; option.textContent = entry.label;
+      select.append(option);
+    }
+  }
+  // A remembered choice can name a service that no longer exists, because it
+  // was removed from the companion's registry since it was stored. Fall back to
+  // the first available one and persist that, so the stale name does not linger
+  // in storage and reappear on the next load.
+  if (!providers.some(entry => entry.id === providerId)) {
+    providerId = providers[0].id;
+    try { localStorage.setItem('provider', providerId); } catch {}
+  }
+  select.value = providerId;
+  applyProviderText();
+}
 function node(tag, className, text) {
   const element = document.createElement(tag); element.className = className;
   if (text !== undefined) element.textContent = text;
@@ -107,12 +166,13 @@ function updateSetup() {
   step('step-developer', loaded);
   step('step-load', loaded);
   step('step-signin', chatSignedIn);
-  $('step-signin-text').textContent = chatSignedIn ? 'Signed in to ChatGPT in this browser.'
-    : chatTabs ? 'A ChatGPT tab is open but not signed in. Sign in to continue.'
-    : 'Open ChatGPT in that browser and sign in normally.';
+  const label = providerLabel();
+  $('step-signin-text').textContent = chatSignedIn ? `Signed in to ${label} in this browser.`
+    : chatTabs ? `A ${label} tab is open but not signed in. Sign in to continue.`
+    : 'in that browser and sign in normally.';
   step('step-ready', loaded && chatSignedIn);
   $('step-ready-text').textContent = loaded && chatSignedIn
-    ? 'Ready. The companion reuses one ChatGPT tab and returns completed replies here.'
+    ? `Ready. The companion reuses one ${label} tab and returns completed replies here.`
     : connected && !loaded
     ? `Reload the companion at chrome://extensions: v${extensionVersion} is loaded, v${packagedExtension} is ready.`
     : 'Reload this page once the steps above are done.';
@@ -161,7 +221,7 @@ function renderReview(chat) {
   }
   target.append(document.createTextNode(text.slice(last)));
 }
-// ChatGPT frames a returned document in its own block; the companion fences
+// A chat service frames a returned document in its own block; the companion fences
 // those so they can be shown, and copied, separately from the prose.
 function messageParts(text) {
   const parts = [];
@@ -202,7 +262,7 @@ function renderMessage(article, message) {
   for (const part of parts) {
     if (!part.block) { article.append(node('div', 'message-text', part.text)); continue; }
     // A returned document keeps the page's own type; only a code sample is set
-    // in monospace, the way ChatGPT distinguishes the two.
+    // in monospace, the way the chat services distinguish the two.
     const wrapper = node('div', 'reply-block');
     const bar = node('div', 'block-bar');
     bar.append(copyButton(part.text, 'block-copy'));
@@ -210,7 +270,7 @@ function renderMessage(article, message) {
     article.append(wrapper);
   }
   // One copy control per message: a block carries its own, and copying it must
-  // not pick up ChatGPT's commentary around it.
+  // not pick up the reply's commentary around it.
   if (!parts.some(part => part.block)) article.append(copyButton(message.text, 'message-copy'));
 }
 function render() {
@@ -287,9 +347,10 @@ async function dispatch(chat) {
   dispatched.add(pending.id);
   try {
     await api(`chats/${chat.id}/sending`, {turn: pending.id});
-    chat.state = 'sending'; chat.progress = 'Opening ChatGPT…';
+    chat.state = 'sending'; chat.progress = `Opening ${providerLabel()}…`;
     // Only the cloud payload crosses the extension boundary. No original or vault.
-    window.postMessage({source: 'private-chat-page', type: 'send', id: pending.id, text: pending.outbound}, location.origin);
+    window.postMessage({source: 'private-chat-page', type: 'send', id: pending.id,
+      text: pending.outbound, provider: providerId}, location.origin);
     if (chat.id === current) render();
   } catch (e) { chat.manual = true; chat.manualReason = e.message; if (chat.id === current) render(); }
 }
@@ -321,8 +382,19 @@ window.addEventListener('message', async event => {
     return;
   }
   if (data.type === 'status') {
-    chatSignedIn = Boolean(data.signedIn);
-    chatTabs = Number(data.tabs) || 0;
+    // The companion reports every service it knows plus the tab/sign-in state
+    // of each, so the checklist describes the one that is selected.
+    if (Array.isArray(data.known) && data.known.length) {
+      providers = data.known.map(entry => ({
+        ...entry,
+        newChat: entry.newChat || FALLBACK_PROVIDERS.find(f => f.id === entry.id)?.newChat
+      }));
+      fillProviderSelect();
+    }
+    providerStatus = data.providers || {};
+    const mine = providerStatus[providerId] || {};
+    chatSignedIn = Boolean(mine.signedIn);
+    chatTabs = Number(mine.tabs) || 0;
     updateSetup();
     return;
   }
@@ -424,8 +496,15 @@ document.addEventListener('selectionchange', () => {
 $('mark-selection').onclick = async () => {
   const chat = chats.get(current); if (!chat?.pending || !selected) return;
   try {
-    Object.assign(chat, await api(`chats/${chat.id}/mark`, {turn: chat.pending.id, text: selected, kind: $('review-kind').value}));
-    selected = ''; $('mark-selection').disabled = true; $('review-selection').textContent = 'Marked. Select anything else that should stay private.';
+    const kind = $('review-kind').value;
+    Object.assign(chat, await api(`chats/${chat.id}/mark`, {turn: chat.pending.id, text: selected, kind}));
+    selected = ''; $('mark-selection').disabled = true;
+    // Say what actually happened. Everything flagged here, secrets included, is
+    // remembered in glossary.json beside the app on this machine, which is
+    // gitignored and never leaves it.
+    $('review-selection').textContent = kind === 'SECRET'
+      ? 'Marked and remembered on this computer. Select anything else that should stay private.'
+      : 'Marked and remembered. Select anything else that should stay private.';
     error(''); render();
   } catch (e) { error(e.message); }
 };
@@ -440,7 +519,7 @@ $('review-discard').onclick = () => $('cancel').click();
 $('review-toggle').onchange = () => { try { localStorage.setItem('review-mode', $('review-toggle').checked ? '1' : ''); } catch {} };
 try { $('review-toggle').checked = localStorage.getItem('review-mode') === '1'; } catch {}
 // Loopback polling only: this asks the local service for the state of a chat,
-// and never touches ChatGPT. Back off while waiting on a reply so an idle page
+// and never touches the chat service. Back off while waiting on a reply so a page
 // is not asking every second for minutes at a time.
 function schedulePoll() {
   const waiting = [...chats.values()].some(chat => chat.state === 'sending');
@@ -548,7 +627,7 @@ async function checkModel() {
     $('local-dot').classList.toggle('down', modelDown);
     $('local-ai').textContent = !status.reachable ? `No answer from ${address}`
       : status.installed === false ? `${status.model} missing on ${address}`
-      : `${status.remote ? 'Remote' : 'Local'} AI: ${address} · ChatGPT replies`;
+      : `${status.remote ? 'Remote' : 'Local'} AI: ${address} · ${providerLabel()} replies`;
     modelReason = modelDown ? (status.reason || 'The filtering model is unavailable.') : '';
   } catch {
     modelDown = true;
@@ -608,6 +687,18 @@ function ping() {
   window.postMessage({source:'private-chat-page',type:'ping'},location.origin);
   askStatus();
 }
+// Switching service relabels the page, re-reads that service's sign-in state
+// and applies to the next message sent; a reply already in flight is unaffected
+// because its job carries the provider it was dispatched with.
+$('provider').onchange = () => {
+  providerId = $('provider').value;
+  try { localStorage.setItem('provider', providerId); } catch {}
+  const mine = providerStatus[providerId] || {};
+  chatSignedIn = Boolean(mine.signedIn);
+  chatTabs = Number(mine.tabs) || 0;
+  applyProviderText(); updateSetup(); checkModel(); askStatus(); render();
+};
+fillProviderSelect();
 setInterval(ping, 3000); ping();
-setTimeout(() => { if (!connected) $('connection-text').textContent = 'Connect the Chrome extension to use your ChatGPT account'; }, 1600);
+setTimeout(() => { if (!connected) $('connection-text').textContent = `Connect the Chrome extension to use your ${providerLabel()} account`; }, 1600);
 newChat();

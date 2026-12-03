@@ -1,14 +1,20 @@
 {
   "manifest_version": 3,
   "name": "Privacy Chat Companion",
-  "version": "0.5.25",
-  "description": "Send locally filtered messages through your signed-in ChatGPT tab and return replies to Privacy Chat.",
+  "version": "0.9.2",
+  "description": "Send locally filtered messages through a chat service you are already signed in to — ChatGPT, Gemini, Copilot or Claude — and return replies to Privacy Chat.",
   "permissions": [
     "storage",
     "alarms"
   ],
   "host_permissions": [
-    "https://chatgpt.com/*"
+    "https://chatgpt.com/*",
+    "https://chat.openai.com/*",
+    "https://gemini.google.com/*",
+    "https://copilot.microsoft.com/*",
+    "https://copilot.com/*",
+    "https://claude.ai/*",
+    "https://learnkata.ai/*"
   ],
   "icons": {
     "16": "icons/16.png",
@@ -31,16 +37,23 @@
     },
     {
       "matches": [
-        "https://chatgpt.com/*"
+        "https://chatgpt.com/*",
+        "https://chat.openai.com/*",
+        "https://gemini.google.com/*",
+        "https://copilot.microsoft.com/*",
+        "https://copilot.com/*",
+        "https://claude.ai/*",
+        "https://learnkata.ai/*"
       ],
       "js": [
-        "chatgpt.js"
+        "providers.js",
+        "chat.js"
       ],
       "run_at": "document_idle"
     }
   ],
   "action": {
-    "default_title": "Privacy Chat \u2014 open the local page",
+    "default_title": "Privacy Chat — open the local page",
     "default_popup": "popup.html",
     "default_icon": {
       "16": "icons/16.png",

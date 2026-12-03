@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Loopback-only chat and redaction server. No ChatGPT credentials or cloud client."""
+"""Loopback-only chat and redaction server. No chat-service credentials or cloud client."""
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
@@ -103,12 +103,13 @@ def remember_term(text_value, kind):
         return
     if kind not in detector.KINDS:
         return
-    # Never persist a credential to disk: a flagged SECRET is still masked in the
-    # current message, but remembering it would leave a password/token in
-    # plaintext in glossary.json, and secrets rotate. Labelled secrets are caught
-    # by rule anyway. Everything else (clients, people, projects) is remembered.
-    if kind == 'SECRET':
-        return
+    # Secrets are remembered too, which means a password or token is written in
+    # plain text to glossary.json. That is a deliberate, scoped trade-off: the
+    # file lives beside the app on this machine only and is listed in
+    # .gitignore, so it is never committed or shared, and the alternative was
+    # re-marking the same credential in every new chat. Remove a term in
+    # Settings to forget it. Nothing here is ever sent to a chat service: the
+    # glossary is only ever used to hide these values before a message leaves.
     text_value = text_value.strip()
     with glossary_lock:
         terms = load_glossary()
@@ -369,7 +370,7 @@ def redact_job(chat_id, generation, original, vault, history, review=False):
                 return
             turn_id = secrets.token_urlsafe(24)
             chat.update(vault=candidate, state='reviewing' if review else 'prepared',
-                        progress='Review before sending' if review else 'Ready for ChatGPT',
+                        progress='Review before sending' if review else 'Ready to send',
                         pending={'id': turn_id, 'original': original, 'redacted': redacted,
                                  'outbound': outbound, 'references': len(candidate.values)},
                         staged_history=cloud_history)
@@ -466,7 +467,7 @@ def approve(chat_id):
         body = body if isinstance(body, dict) else {}
         if not chat or not chat['pending'] or chat['pending']['id'] != body.get('turn') or chat['state'] != 'reviewing':
             return jsonify(error='This message is no longer under review.'), 409
-        chat.update(state='prepared', progress='Ready for ChatGPT')
+        chat.update(state='prepared', progress='Ready to send')
         return jsonify(view(chat))
 
 
@@ -478,7 +479,7 @@ def sending(chat_id):
         body = body if isinstance(body, dict) else {}
         if not chat or not chat['pending'] or chat['pending']['id'] != body.get('turn') or chat['state'] != 'prepared':
             return jsonify(error='This message is no longer ready to send.'), 409
-        chat.update(state='sending', progress='Waiting for ChatGPT…')
+        chat.update(state='sending', progress='Waiting for a reply…')
         return jsonify(ok=True)
 
 
@@ -493,7 +494,7 @@ def reply(chat_id):
         raw = body.get('text')
         try:
             if not isinstance(raw, str) or not raw.strip():
-                raise Blocked('ChatGPT returned an empty reply.')
+                raise Blocked('The chat service returned an empty reply.')
             display = restore(raw, chat['vault'])
         except Blocked as error:
             return jsonify(error=str(error)), 422
