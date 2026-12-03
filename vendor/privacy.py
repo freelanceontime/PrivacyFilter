@@ -249,6 +249,26 @@ PUBLIC_ROLE_LABELS = frozenset({
 })
 
 
+# Public, widely documented security tooling. A small local model reads a tool
+# name in a pentest report as something belonging to the engagement and hides
+# it, which strips vocabulary the report needs to keep: a finding that says the
+# issue was found with [[PRIVATE_CLIENT_...]] is worse than useless. Measured:
+# every detector prompt variant tried classified "Burp Suite Professional" as
+# private. Whole-value exact matches only, so a real client name that merely
+# contains one of these words is untouched.
+PUBLIC_PRODUCTS = frozenset({
+    'burp', 'burp pro', 'burp suite', 'burp suite community',
+    'burp suite community edition', 'burp suite enterprise',
+    'burp suite enterprise edition', 'burp suite professional',
+})
+
+
+def is_public_product(entity):
+    return (isinstance(entity, dict) and entity.get('kind') in ('CLIENT', 'PROJECT', 'SCOPE', 'VALUE')
+            and isinstance(entity.get('text'), str)
+            and entity['text'].strip().casefold() in PUBLIC_PRODUCTS)
+
+
 def is_public_role_label(entity):
     return (isinstance(entity, dict) and entity.get('kind') in ('CLIENT', 'PROJECT', 'SCOPE', 'VALUE')
             and isinstance(entity.get('text'), str)
@@ -499,7 +519,7 @@ def redact_text(text, vault, known=(), model=None, local_call=ollama_json,
             # ("The" before "portal"). Dropping it keeps articles out of the
             # vault, which Review cannot undo once a value is masked.
             entity = {'text': value, 'kind': kind}
-            if not is_stopword_label(entity) and not is_credential_label(entity):
+            if not is_stopword_label(entity) and not is_credential_label(entity)                     and not is_public_product(entity):
                 entities.append(entity)
     def valid_entity(entity):
         return entity_status(entity, text) == 'valid'
@@ -578,7 +598,7 @@ def redact_text(text, vault, known=(), model=None, local_call=ollama_json,
                 entities.extend(e for e in accepted
                                 if e['text'].casefold() not in public
                                 and not is_public_role_label(e) and not is_stopword_label(e)
-                                and not is_credential_label(e))
+                                and not is_credential_label(e) and not is_public_product(e))
                 break
         if attempt:
             raise Blocked('Invalid or hallucinated local entity after retry; cloud request blocked.')
@@ -586,6 +606,32 @@ def redact_text(text, vault, known=(), model=None, local_call=ollama_json,
                          'substrings copied from the input, without changing spaces, punctuation or '
                          'spelling. Do not extract markers. Use an empty entities array if no '
                          'additional private substrings remain.'})
+    # A client written as "Halebrook Financial Ltd (HFL)" otherwise leaves its
+    # acronym in clear text: the detector hides the full name and ignores the
+    # short form, both in the brackets and in every later standalone mention,
+    # which identifies the client on its own. Measured with gemma4: the full
+    # name was hidden in every run and the acronym in none, however the prompt
+    # asked for it, so derive it here instead of relying on the model.
+    #
+    # Bounded deliberately: an acronym qualifies only where it sits in brackets
+    # directly after a value already judged private, so this rule cannot
+    # introduce an entity of its own, and it is registered as a whole-word term
+    # so a short form never matches inside an unrelated word.
+    for entity in list(entities):
+        if entity['kind'] not in ('CLIENT', 'PROJECT', 'PERSON', 'SCOPE', 'VALUE'):
+            continue
+        pattern = re.escape(entity['text']) + r'\s*\(\s*([A-Z][A-Za-z0-9&.-]{1,9})\s*\)'
+        for match in re.finditer(pattern, text):
+            acronym = match.group(1)
+            if any(acronym.casefold() == existing['text'].casefold() for existing in entities):
+                continue
+            candidate = {'text': acronym, 'kind': entity['kind']}
+            if (is_stopword_label(candidate) or is_public_role_label(candidate)
+                    or is_public_product(candidate) or is_credential_label(candidate)):
+                continue
+            entities.append(candidate)
+            boundary_terms.add(acronym.casefold())
+
     # Compute spans on the ORIGINAL input. Merge overlaps to avoid partial credential leaks.
     protected = sorted((m.start(), m.end()) for marker in protected_markers
                        for m in re.finditer(re.escape(marker), text, flags=re.IGNORECASE))

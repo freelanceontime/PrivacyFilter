@@ -637,8 +637,7 @@ function renderAdvisory(byProvider) {
   head.textContent = `${label} looks different from when it last worked.`;
   const list = document.createElement('ul');
   for (const note of notes) list.append(node('li', '', note));
-  const tail = node('p', '', 'Nothing is blocked — send as usual. If a reply does not come back, '
-    + 'open Side by side to see what the companion read from the page.');
+  const tail = node('p', '', 'Nothing is blocked — send as usual.');
   tail.style.margin = '6px 0 0';
   box.append(head, list, tail);
   box.hidden = false;
