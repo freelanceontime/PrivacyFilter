@@ -185,13 +185,117 @@ function showExtraction(chat) {
   $('extraction').hidden = !present;
   if (present) $('extraction-text').textContent = chat.extraction;
 }
+const TOKEN_PARTS = /\[\[PRIVATE_([A-Z]+)_[a-f0-9]+_\d+\]\]/;
+const kindOfToken = token => (token.match(TOKEN_PARTS)?.[1] || 'VALUE').toLowerCase();
+
+// Split a redacted message into its literal runs and the tokens between them,
+// always literal-first and literal-last: [L0, T1, L1, ... Tn, Ln].
+function splitOnTokens(text) {
+  const parts = [];
+  let last = 0;
+  for (const match of text.matchAll(TOKEN)) {
+    parts.push({literal: text.slice(last, match.index)}, {token: match[0]});
+    last = match.index + match[0].length;
+  }
+  parts.push({literal: text.slice(last)});
+  return parts;
+}
+
+// Work out which span of the original became which token, by anchoring on the
+// literal text that surrounds each one. Derived here on purpose: the page
+// already holds the original, so this needs nothing new from the server and the
+// vault stays where it is. Returns null if the alignment is not exact, and the
+// caller then shows plain text rather than a guess.
+function alignToOriginal(original, redacted) {
+  const parts = splitOnTokens(redacted);
+  if (parts.length === 1) return null;
+  const out = [];
+  const head = parts[0].literal;
+  if (!original.startsWith(head)) return null;
+  if (head) out.push({text: head, ref: null});
+  let cursor = head.length;
+  for (let index = 1; index < parts.length; index += 2) {
+    const token = parts[index].token;
+    const after = parts[index + 1].literal;
+    const isLast = index + 1 === parts.length - 1;
+    let end;
+    if (after) {
+      end = original.indexOf(after, cursor);
+      if (end < 0) return null;
+    } else if (isLast) {
+      end = original.length;
+    } else {
+      return null;  // two tokens with nothing between them: the split is ambiguous
+    }
+    out.push({text: original.slice(cursor, end), ref: token});
+    cursor = end;
+    if (after) { out.push({text: after, ref: null}); cursor += after.length; }
+  }
+  // Every character of the original must be accounted for, which rejects a
+  // mis-split where an anchor also occurred inside a hidden value.
+  if (cursor !== original.length) return null;
+  return out;
+}
+
+// Nodes, never HTML: a private value could otherwise carry markup into the page.
+function paintSpans(target, spans) {
+  target.replaceChildren();
+  for (const span of spans) {
+    if (!span.ref) { target.append(document.createTextNode(span.text)); continue; }
+    const mark = node('span', 'hidden-value kind-' + kindOfToken(span.ref), span.text);
+    mark.dataset.ref = span.ref;
+    mark.title = kindOfToken(span.ref).toUpperCase() + ' — hidden before sending';
+    target.append(mark);
+  }
+}
+
+// The redacted side: every token coloured by its kind, carrying the same ref as
+// the value it replaced so hovering either one highlights the pair.
+function paintRedacted(target, text) {
+  paintSpans(target, splitOnTokens(text).map(part =>
+    part.token === undefined ? {text: part.literal, ref: null} : {text: part.token, ref: part.token}));
+}
+
 function showComparison(data) {
   $('comparison').hidden = !$('compare-toggle').checked || !data;
   if (!data) return;
-  $('original-text').textContent = data.original ?? data.text;
-  $('redacted-text').textContent = data.redacted ?? 'Checking locally…';
-  $('outbound-text').textContent = data.outbound ?? 'No message has been sent.';
+  const original = data.original ?? data.text ?? '';
+  const redacted = data.redacted ?? null;
+  const aligned = redacted ? alignToOriginal(original, redacted) : null;
+  if (aligned) paintSpans($('original-text'), aligned);
+  else $('original-text').textContent = original;
+  if (redacted) paintRedacted($('redacted-text'), redacted);
+  else $('redacted-text').textContent = 'Checking locally…';
+  if (data.outbound) paintRedacted($('outbound-text'), data.outbound);
+  else $('outbound-text').textContent = 'No message has been sent.';
+  showLegend(redacted);
 }
+
+// Only the kinds this message actually contains, so the legend stays short.
+function showLegend(redacted) {
+  const box = $('compare-legend');
+  const kinds = [...new Set([...(redacted || '').matchAll(TOKEN)].map(m => kindOfToken(m[0])))];
+  box.replaceChildren();
+  box.hidden = !kinds.length;
+  for (const kind of kinds.sort()) {
+    const row = node('span', '');
+    const swatch = document.createElement('i');
+    swatch.className = 'hidden-value kind-' + kind;
+    row.append(swatch, document.createTextNode(kind.toUpperCase()));
+    box.append(row);
+  }
+}
+
+// Hovering a value or its token lights up both sides of the pair.
+$('comparison').addEventListener('mouseover', event => {
+  const ref = event.target.closest('[data-ref]')?.dataset.ref;
+  for (const mark of $('comparison').querySelectorAll('[data-ref]')) {
+    mark.classList.toggle('linked', Boolean(ref) && mark.dataset.ref === ref);
+  }
+});
+$('comparison').addEventListener('mouseleave', () => {
+  for (const mark of $('comparison').querySelectorAll('.linked')) mark.classList.remove('linked');
+});
 // The redacted text is rendered as nodes, never HTML: a private value could
 // otherwise carry markup into this page.
 function renderReview(chat) {
