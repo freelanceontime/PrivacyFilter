@@ -84,11 +84,19 @@ async function chatStatus() {
   for (const provider of P.PROVIDERS) {
     const tabs = await tabsFor(provider);
     let signedIn = false;
+    let capabilities = null;
     for (const tab of tabs) {
       const state = await chrome.tabs.sendMessage(tab.id,{type:'inspect'}).catch(() => null);
-      if (state?.ready) { signedIn = true; break; }
+      if (state?.ready) signedIn = true;
+      // A read-only structural probe from whichever tab answers, for the
+      // startup advisory. It stays null when no tab for this service is open,
+      // which the page reports as "not checked" rather than as a problem.
+      if (!capabilities) {
+        capabilities = await chrome.tabs.sendMessage(tab.id,{type:'capabilities'}).catch(() => null);
+      }
+      if (signedIn && capabilities) break;
     }
-    providers[provider.id] = {tabs:tabs.length, signedIn};
+    providers[provider.id] = {tabs:tabs.length, signedIn, capabilities};
   }
   return {providers, version:chrome.runtime.getManifest().version,
     known:P.PROVIDERS.map(({id, label, newChat}) => ({id, label, newChat}))};

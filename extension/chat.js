@@ -635,7 +635,31 @@
 
   chrome.runtime.onMessage.addListener((message, _sender, respond) => {
     log('message received:', message.type);
-    if (message.type === 'inspect') {
+    if (message.type === 'capabilities') {
+      // A read-only structural probe, for the startup check. It reports only
+      // what can honestly be established on an idle page: that this script was
+      // injected at all, that the account is signed in (a composer exists),
+      // which selector tier the composer resolved at, and whether every
+      // selector still parses in this browser.
+      //
+      // It deliberately does NOT claim anything about the send control, the
+      // answer body or the completion markers: those elements do not exist
+      // until the composer holds text or a reply is generating, so their
+      // absence here is normal and reporting it as breakage would cry wolf on
+      // every start. Whether the reply path still works is answered by the
+      // recorded outcome of the last real send, not by this probe.
+      const editor = editorElement();
+      const broken = [];
+      for (const field of ['editor', 'send', 'stop', 'userTurn', 'assistantTurn', 'answerBody', 'completed', 'turnContainer']) {
+        for (const {selector} of P.selectorTiers(provider, field)) {
+          try { document.querySelector(selector); }
+          catch { broken.push(field + ': ' + selector); }
+        }
+      }
+      respond({provider:provider.id, injected:true, signedIn:visible(editor),
+        editorTier:matched.editor || null, holdsConversation:holdsConversation(),
+        unsupportedSelectors:broken, version:chrome.runtime.getManifest().version});
+    } else if (message.type === 'inspect') {
       const editor = editorElement();
       const text = editorText(editor);
       const noConversation = !holdsConversation();

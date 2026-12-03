@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Privacy Chat Companion",
-  "version": "0.9.2",
+  "version": "0.9.3",
   "description": "Send locally filtered messages through a chat service you are already signed in to — ChatGPT, Gemini, Copilot or Claude — and return replies to Privacy Chat.",
   "permissions": [
     "storage",

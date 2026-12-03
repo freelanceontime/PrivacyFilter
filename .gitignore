@@ -10,6 +10,9 @@ config.json
 # Remembered terms the user has flagged (real client names). Never commit.
 glossary.json
 
+# Per-machine record of which chat services last worked. Local observation only.
+provider_health.json
+
 # Test and development output
 node_modules/
 artifacts/

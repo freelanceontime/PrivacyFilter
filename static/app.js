@@ -392,6 +392,7 @@ window.addEventListener('message', async event => {
       fillProviderSelect();
     }
     providerStatus = data.providers || {};
+    observeProviders();
     const mine = providerStatus[providerId] || {};
     chatSignedIn = Boolean(mine.signedIn);
     chatTabs = Number(mine.tabs) || 0;
@@ -430,10 +431,14 @@ window.addEventListener('message', async event => {
       chat.epoch = (chat.epoch || 0) + 1;
       const updated = await api(`chats/${chat.id}/reply`, {turn: data.id, text: data.text});
       Object.assign(chat, updated, {manual:false}); if (chat.id === current) { render(); $('prompt').focus(); }
+      // A completed round trip is the only thing that earns "known good".
+      reportHealth(providerId, 'worked',
+        {capabilities: providerStatus[providerId]?.capabilities}).then(showAdvisory);
     } catch (e) { chat.manual = true; chat.manualReason = e.message; if (chat.id === current) {render(); error(e.message);} }
   } else if (data.type === 'error') {
     chat.manual = true; chat.manualReason = data.message + ' Use the filtered message below to continue manually.';
     if (chat.id === current) render();
+    reportHealth(providerId, 'failed', {reason: data.message}).then(showAdvisory);
   }
 });
 $('composer').onsubmit = event => { event.preventDefault(); send(); };
@@ -604,6 +609,44 @@ function renderGlossary(terms) {
   }
   updateGlossaryButton();
 }
+// The startup advisory. The companion probes each service's page read-only and
+// the local service remembers what was true the last time a message actually
+// came back, so the app can say "this looks different from when it worked"
+// without ever getting in the way. Nothing here blocks a send: a changed page
+// often still works, and only a real message proves it either way.
+let reportedObservation = {};
+async function reportHealth(provider, event, extra) {
+  try { return await api('provider-health', {provider, event, ...extra}); }
+  catch { return null; }
+}
+// Sent once per service per page load, when its probe first arrives.
+function observeProviders() {
+  for (const [id, state] of Object.entries(providerStatus)) {
+    if (!state?.capabilities || reportedObservation[id]) continue;
+    reportedObservation[id] = true;
+    reportHealth(id, 'observed', {capabilities: state.capabilities}).then(showAdvisory);
+  }
+}
+function renderAdvisory(byProvider) {
+  const box = $('advisory');
+  const label = providerLabel();
+  const notes = byProvider?.[providerId]?.advisories || [];
+  box.replaceChildren();
+  if (!notes.length) { box.hidden = true; return; }
+  const head = document.createElement('strong');
+  head.textContent = `${label} looks different from when it last worked.`;
+  const list = document.createElement('ul');
+  for (const note of notes) list.append(node('li', '', note));
+  const tail = node('p', '', 'Nothing is blocked — send as usual. If a reply does not come back, '
+    + 'open Side by side to see what the companion read from the page.');
+  tail.style.margin = '6px 0 0';
+  box.append(head, list, tail);
+  box.hidden = false;
+}
+async function showAdvisory() {
+  try { renderAdvisory((await api('provider-health', null, 'GET')).providers); }
+  catch {}
+}
 async function loadGlossary() {
   try { renderGlossary((await api('glossary', null, 'GET')).terms || []); } catch {}
 }
@@ -696,9 +739,10 @@ $('provider').onchange = () => {
   const mine = providerStatus[providerId] || {};
   chatSignedIn = Boolean(mine.signedIn);
   chatTabs = Number(mine.tabs) || 0;
-  applyProviderText(); updateSetup(); checkModel(); askStatus(); render();
+  applyProviderText(); updateSetup(); checkModel(); askStatus(); render(); showAdvisory();
 };
 fillProviderSelect();
+showAdvisory();
 setInterval(ping, 3000); ping();
 setTimeout(() => { if (!connected) $('connection-text').textContent = `Connect the Chrome extension to use your ${providerLabel()} account`; }, 1600);
 newChat();

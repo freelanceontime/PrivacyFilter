@@ -10,3 +10,7 @@
    follows the page colour-scheme in both themes and stays reachable by
    keyboard; only the chrome around it is restyled. */
 .model{display:flex;align-items:center;gap:8px}.model .with{color:var(--muted);font-weight:400;font-size:12px;margin:0}#provider{border:1px solid var(--border-input);border-radius:9px;background-color:var(--surface);color:inherit;font:inherit;font-size:13px;font-weight:500;padding:6px 8px;cursor:pointer}#provider:hover{background-color:var(--hover)}@media(max-width:800px){.model .with{display:none}#provider{font-size:12px;padding:5px 6px}}
+/* Startup advisory: a chat service looks different from when it last
+   worked. Informational only — nothing is blocked, so it is styled as a
+   note rather than an error. */
+.advisory{max-width:950px;margin:10px auto 0;padding:11px 14px;border-radius:10px;background:var(--panel);border:1px solid var(--border-panel);color:var(--text-soft);font-size:11px;line-height:1.6}.advisory strong{color:var(--warn);font-weight:600}.advisory ul{margin:6px 0 0;padding-left:18px}.advisory li{margin:3px 0}

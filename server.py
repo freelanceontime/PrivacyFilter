@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Loopback-only chat and redaction server. No chat-service credentials or cloud client."""
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 import json
 import os
 import logging
 from pathlib import Path
+import re
 import secrets
 import threading
 import time
@@ -15,6 +17,7 @@ from flask import Flask, jsonify, request, session, send_from_directory
 
 CONFIG = Path(__file__).resolve().parent / 'config.json'
 GLOSSARY = Path(__file__).resolve().parent / 'glossary.json'
+HEALTH = Path(__file__).resolve().parent / 'provider_health.json'
 
 
 def load_config():
@@ -56,6 +59,7 @@ PORT = 8787
 ORIGIN = f'http://127.0.0.1:{PORT}'
 lock = threading.RLock()
 glossary_lock = threading.Lock()
+health_lock = threading.Lock()
 chats = {}
 executor = ThreadPoolExecutor(max_workers=2)
 
@@ -443,6 +447,109 @@ def mark(chat_id):
         # automatically in every future message, in this chat and new ones.
         remember_term(body.get('text'), body.get('kind'))
         return jsonify(view(chat))
+
+
+# What was true about each chat service the last time a message actually went
+# through it, and how the most recent attempt ended. This is observation, not
+# configuration: it exists so the app can say "something about this service has
+# changed since we last saw it work" at startup. It never blocks a send, and it
+# is advisory only — a structural change often still works, and the only proof
+# either way is a real message.
+def load_health():
+    try:
+        data = json.loads(HEALTH.read_text(encoding='utf-8'))
+        return data if isinstance(data, dict) else {}
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as error:
+        print(f'Ignoring {HEALTH.name}: {error}', flush=True)
+        return {}
+
+
+def save_health(data):
+    HEALTH.write_text(json.dumps(data, ensure_ascii=False, indent=2) + os.linesep, encoding='utf-8')
+
+
+# The part of a probe that is worth comparing between runs. The composer tier
+# matters because a drop from the service's own selector to a generic fallback
+# means its markup moved; selectors this browser cannot parse matter because
+# they silently match nothing.
+def fingerprint(capabilities):
+    if not isinstance(capabilities, dict):
+        return None
+    return {'editor_tier': capabilities.get('editorTier'),
+            'signed_in': bool(capabilities.get('signedIn')),
+            'unsupported': sorted(capabilities.get('unsupportedSelectors') or [])}
+
+
+def advise(entry):
+    """Plain advisories for one service. Empty when nothing looks different."""
+    notes = []
+    seen = entry.get('last_seen')
+    good = entry.get('known_good')
+    if seen and seen.get('unsupported'):
+        notes.append('This browser cannot use %d of the rules for this service, so they match nothing.'
+                     % len(seen['unsupported']))
+    if seen and good:
+        if good.get('editor_tier') == 'provider' and seen.get('editor_tier') == 'generic':
+            notes.append('Its message box is now found only by a fallback rule, so the page has changed '
+                         'since this service last worked. Sending may still work.')
+        elif seen.get('editor_tier') is None and seen.get('signed_in'):
+            notes.append('Its message box could not be recognised at all, so a send would probably fail.')
+    # Ordered by an explicit sequence, not by timestamp: these are stamped to
+    # the second, so a failure recorded in the same second as a success would
+    # otherwise be treated as older and never reported.
+    failure = entry.get('last_failure')
+    success = entry.get('last_success')
+    if failure and (not success or failure.get('seq', 0) > success.get('seq', 0)):
+        notes.append('The last message sent to it did not come back: %s' % (failure.get('reason') or 'unknown reason'))
+    return notes
+
+
+@app.get('/api/provider-health')
+def provider_health_get():
+    with health_lock:
+        data = load_health()
+    return jsonify(providers={pid: {**entry, 'advisories': advise(entry)}
+                              for pid, entry in data.items()})
+
+
+@app.post('/api/provider-health')
+def provider_health_post():
+    body = request.get_json(silent=True)
+    body = body if isinstance(body, dict) else {}
+    provider = body.get('provider')
+    event = body.get('event')
+    if not isinstance(provider, str) or not re.fullmatch(r'[a-z0-9-]{1,32}', provider):
+        return jsonify(error='Unknown chat service.'), 400
+    if event not in ('observed', 'worked', 'failed'):
+        return jsonify(error='Unknown health event.'), 400
+    stamp = datetime.now(timezone.utc).isoformat(timespec='seconds')
+    with health_lock:
+        data = load_health()
+        entry = data.get(provider) if isinstance(data.get(provider), dict) else {}
+        entry['seq'] = int(entry.get('seq') or 0) + 1
+        if event == 'observed':
+            seen = fingerprint(body.get('capabilities'))
+            if seen:
+                entry['last_seen'] = {**seen, 'at': stamp}
+        elif event == 'worked':
+            entry['last_success'] = {'at': stamp, 'seq': entry['seq']}
+            # A real round trip is the only thing that earns "known good", so
+            # promote whatever the probe saw at that moment to the baseline.
+            seen = fingerprint(body.get('capabilities')) or entry.get('last_seen')
+            if seen:
+                entry['known_good'] = {k: v for k, v in seen.items() if k != 'at'}
+        else:
+            reason = body.get('reason')
+            entry['last_failure'] = {'at': stamp, 'seq': entry['seq'],
+                                     'reason': (reason[:200] if isinstance(reason, str) else None)}
+        data[provider] = entry
+        try:
+            save_health(data)
+        except OSError as error:
+            print(f'Could not write {HEALTH.name}: {error}', flush=True)
+    return jsonify(ok=True, advisories=advise(entry))
 
 
 @app.get('/api/glossary')
