@@ -1,11 +1,12 @@
 {
   "manifest_version": 3,
   "name": "Privacy Chat Companion",
-  "version": "0.9.4",
-  "description": "Send locally filtered messages through a chat service you are already signed in to — ChatGPT, Gemini, Copilot or Claude — and return replies to Privacy Chat.",
+  "version": "0.9.5",
+  "description": "Send locally filtered messages through a chat service you are already signed in to \u2014 ChatGPT, Gemini, Copilot or Claude \u2014 and return replies to Privacy Chat.",
   "permissions": [
     "storage",
-    "alarms"
+    "alarms",
+    "scripting"
   ],
   "host_permissions": [
     "https://chatgpt.com/*",
@@ -32,6 +33,7 @@
         "http://192.168.1.123/*"
       ],
       "js": [
+        "app-origins.js",
         "local.js"
       ],
       "run_at": "document_start"
@@ -54,7 +56,7 @@
     }
   ],
   "action": {
-    "default_title": "Privacy Chat — open the local page",
+    "default_title": "Privacy Chat \u2014 open the local page",
     "default_popup": "popup.html",
     "default_icon": {
       "16": "icons/16.png",
@@ -62,5 +64,12 @@
       "48": "icons/48.png",
       "128": "icons/128.png"
     }
+  },
+  "optional_host_permissions": [
+    "http://*/*"
+  ],
+  "options_ui": {
+    "page": "options.html",
+    "open_in_tab": true
   }
 }

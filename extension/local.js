@@ -1,13 +1,15 @@
 // This script has no cookie permission and never reads the local page's DOM.
-if (['http://127.0.0.1:8787', 'http://192.168.1.123:8787'].includes(location.origin)) {
+if (location.port === '8787') {
+  const origins = globalThis.PrivacyChatOrigins;
   const publish = data => window.postMessage({source: 'private-chat-companion', ...data}, location.origin);
   const connected = () => { try { return Boolean(chrome.runtime?.id); } catch { return false; } };
-  window.addEventListener('message', event => {
+  window.addEventListener('message', async event => {
     if (event.source !== window || event.origin !== location.origin || event.data?.source !== 'private-chat-page') return;
     const data = event.data;
     // Reloading the extension orphans this script: every chrome.* call then
     // throws, so a send would disappear without reaching the companion.
     if (!connected()) { publish({type:'stale'}); return; }
+    if (!await origins.allows(location.origin)) return;
     if (data.type === 'ping') { publish({type:'ready',version:chrome.runtime.getManifest().version}); return; }
     if (data.type === 'status') {
       try {

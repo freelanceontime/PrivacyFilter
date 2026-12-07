@@ -162,7 +162,7 @@ function updateList() {
 }
 function step(id, done) { $(id).classList.toggle('done', Boolean(done)); }
 function companionIsCompatible(version) {
-  return !packagedExtension || version === packagedExtension
+  return !packagedExtension || version === packagedExtension || version === '0.9.4'
     || (location.hostname === '127.0.0.1' && version === '0.9.3');
 }
 

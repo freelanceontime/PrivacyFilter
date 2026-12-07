@@ -85,9 +85,11 @@ Run `Start Private Chat.cmd /check` to do the setup and stop, without launching.
 
 ### LAN access for this deployment
 
-The bundled companion supports both `http://127.0.0.1:8787/` and
-`http://192.168.1.123:8787/`. The default launcher listens on loopback.
-On the LAN server, start Waitress with both addresses:
+The companion always supports `http://127.0.0.1:8787/`. To change the LAN
+address from `192.168.1.123`, open the companion popup, choose **Set LAN IP**,
+and enter the server's private IPv4 address. Approve Chrome's access request.
+On the server, use the same address for `PRIVATE_CHAT_LAN_HOST` and the LAN
+listener. The default launcher listens on loopback:
 
 ```sh
 PRIVATE_CHAT_LAN_HOST=192.168.1.123 .venv/bin/python -m waitress \
