@@ -22,7 +22,7 @@ Keep the folder in place after loading the extension. The background server runs
 until Windows signs out/restarts (or its Python process is stopped). Starting the
 launcher again opens the existing service. Reloading the webpage starts a new
 local session view; it does not recover old chats. Chrome is the intended browser.
-The extension only connects to `http://127.0.0.1:8787/`, not `localhost` or a public website.
+Use `http://127.0.0.1:8787/` for the default loopback setup.
 
 ## Local AI
 
@@ -82,6 +82,22 @@ hand works too (`.venv` and `node_modules` are rebuilt or ignored). The launcher
 - prints the path to load as the Chrome companion, then starts the app
 
 Run `Start Private Chat.cmd /check` to do the setup and stop, without launching.
+
+### LAN access for this deployment
+
+The bundled companion supports both `http://127.0.0.1:8787/` and
+`http://192.168.1.123:8787/`. The default launcher listens on loopback.
+On the LAN server, start Waitress with both addresses:
+
+```sh
+PRIVATE_CHAT_LAN_HOST=192.168.1.123 .venv/bin/python -m waitress \
+  --listen=127.0.0.1:8787 --listen=192.168.1.123:8787 server:app
+```
+
+On a LAN client, load the checkout's `extension` folder in Chrome, or
+download the companion ZIP from **Setup** on the LAN page. Use this HTTP
+setup on a trusted network. Manage settings and remembered terms from the
+server's loopback page.
 
 ### Staying up to date
 

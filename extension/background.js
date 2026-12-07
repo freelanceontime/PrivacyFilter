@@ -1,7 +1,7 @@
 'use strict';
 importScripts('providers.js');
 const P = globalThis.PrivacyChatProviders;
-const LOCAL = 'http://127.0.0.1:8787';
+const APP_ORIGINS = ['http://127.0.0.1:8787', 'http://192.168.1.123:8787'];
 const PREFIX = 'job:';
 // One remembered tab per provider, so switching services does not discard the
 // tab the other one was using.
@@ -103,7 +103,7 @@ async function chatStatus() {
 }
 chrome.runtime.onMessage.addListener((message, sender, respond) => {
   (async () => {
-    if (sender.url?.startsWith(LOCAL + '/') && sender.frameId === 0) {
+    if (APP_ORIGINS.some(origin => sender.url?.startsWith(origin + '/')) && sender.frameId === 0) {
       if (message.type === 'status') return await chatStatus();
       if (typeof message.id !== 'string' || !/^[A-Za-z0-9_-]{20,80}$/.test(message.id)) throw new Error('Invalid message identifier.');
       if (message.type === 'cancel') {

@@ -161,10 +161,18 @@ function updateList() {
   }
 }
 function step(id, done) { $(id).classList.toggle('done', Boolean(done)); }
+function companionIsCompatible(version) {
+  return !packagedExtension || version === packagedExtension
+    || (location.hostname === '127.0.0.1' && version === '0.9.3');
+}
+
 function updateSetup() {
-  const loaded = connected && (!packagedExtension || extensionVersion === packagedExtension);
+  const loaded = connected && companionIsCompatible(extensionVersion);
   step('step-developer', loaded);
   step('step-load', loaded);
+  const needsLanCompanion = !loaded && location.hostname !== '127.0.0.1';
+  $('lan-companion-download').hidden = !needsLanCompanion;
+  $('lan-companion-instructions').hidden = !needsLanCompanion;
   step('step-signin', chatSignedIn);
   const label = providerLabel();
   $('step-signin-text').textContent = chatSignedIn ? `Signed in to ${label} in this browser.`
@@ -346,10 +354,33 @@ function messageParts(text) {
   parts.push({block, code, text: buffer.join('\n').trim()});
   return parts.filter(part => part.text);
 }
+async function writeClipboard(value) {
+  if (navigator.clipboard) {
+    await navigator.clipboard.writeText(value);
+    return;
+  }
+
+  // Chrome exposes the Clipboard API only in secure contexts.
+  const focused = document.activeElement;
+  const field = document.createElement('textarea');
+  field.value = value;
+  field.readOnly = true;
+  field.style.position = 'fixed';
+  field.style.opacity = '0';
+  (focused?.closest('dialog[open]') || document.body).append(field);
+  try {
+    field.select();
+    if (!document.execCommand('copy')) throw new Error('Clipboard is unavailable.');
+  } finally {
+    field.remove();
+    focused?.focus();
+  }
+}
+
 async function copyText(value, button) {
   const label = button.textContent;
   try {
-    await navigator.clipboard.writeText(value);
+    await writeClipboard(value);
     button.textContent = 'Copied';
   } catch { button.textContent = 'Copy failed'; }
   setTimeout(() => { button.textContent = label; }, 1600);
@@ -509,7 +540,7 @@ window.addEventListener('message', async event => {
     if (data.version) $('connection-text').textContent += ' · v' + data.version;
     // The app updates itself on launch; the browser will not, so say plainly
     // when the loaded companion is older than the one in this folder.
-    if (packagedExtension && data.version && data.version !== packagedExtension) {
+    if (data.version && !companionIsCompatible(data.version)) {
       $('connection').classList.add('outdated');
       $('connection-text').textContent =
         `Companion v${data.version} is loaded — v${packagedExtension} is ready. Reload it at chrome://extensions`;
@@ -578,11 +609,11 @@ $('cancel').onclick = async () => {
   } catch (e) { error(e.message); }
 };
 $('copy-extraction').onclick = async () => {
-  try { await navigator.clipboard.writeText($('extraction-text').textContent); $('status-text').textContent = 'Extraction details copied'; }
+  try { await writeClipboard($('extraction-text').textContent); $('status-text').textContent = 'Extraction details copied'; }
   catch { error('Clipboard is unavailable. Select the text above to copy it.'); }
 };
 $('copy-outbound').onclick = async () => {
-  try { await navigator.clipboard.writeText(chats.get(current).pending.outbound); $('status-text').textContent = 'Filtered message copied'; }
+  try { await writeClipboard(chats.get(current).pending.outbound); $('status-text').textContent = 'Filtered message copied'; }
   catch { error('Clipboard is unavailable. Copy from the full message in Side by side.'); }
 };
 $('restore-reply').onclick = async () => {
@@ -611,9 +642,9 @@ $('mark-selection').onclick = async () => {
     // Say what actually happened. Everything flagged here, secrets included, is
     // remembered in glossary.json beside the app on this machine, which is
     // gitignored and never leaves it.
-    $('review-selection').textContent = kind === 'SECRET'
-      ? 'Marked and remembered on this computer. Select anything else that should stay private.'
-      : 'Marked and remembered. Select anything else that should stay private.';
+    const marked = location.hostname !== '127.0.0.1' ? 'Marked for this conversation.'
+      : kind === 'SECRET' ? 'Marked and remembered on this computer.' : 'Marked and remembered.';
+    $('review-selection').textContent = marked + ' Select anything else that should stay private.';
     error(''); render();
   } catch (e) { error(e.message); }
 };
@@ -847,5 +878,10 @@ $('provider').onchange = () => {
 fillProviderSelect();
 showAdvisory();
 setInterval(ping, 3000); ping();
-setTimeout(() => { if (!connected) $('connection-text').textContent = `Connect the Chrome extension to use your ${providerLabel()} account`; }, 1600);
+setTimeout(() => {
+  if (connected) return;
+  $('connection-text').textContent = location.hostname === '127.0.0.1'
+    ? `Connect the Chrome extension to use your ${providerLabel()} account`
+    : 'Chrome companion unavailable at this network address. Open Setup for the LAN copy.';
+}, 1600);
 newChat();

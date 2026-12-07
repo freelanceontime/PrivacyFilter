@@ -1,5 +1,5 @@
 // This script has no cookie permission and never reads the local page's DOM.
-if (location.origin === 'http://127.0.0.1:8787') {
+if (['http://127.0.0.1:8787', 'http://192.168.1.123:8787'].includes(location.origin)) {
   const publish = data => window.postMessage({source: 'private-chat-companion', ...data}, location.origin);
   const connected = () => { try { return Boolean(chrome.runtime?.id); } catch { return false; } };
   window.addEventListener('message', event => {

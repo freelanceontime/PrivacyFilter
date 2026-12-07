@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Loopback-only chat and redaction server. No chat-service credentials or cloud client."""
+"""Private chat and redaction server. No chat-service credentials or cloud client."""
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+from io import BytesIO
 import json
 import os
 import logging
@@ -12,8 +13,9 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from zipfile import ZIP_DEFLATED, ZipFile
 
-from flask import Flask, jsonify, request, session, send_from_directory
+from flask import Flask, jsonify, request, session, send_file, send_from_directory
 
 CONFIG = Path(__file__).resolve().parent / 'config.json'
 GLOSSARY = Path(__file__).resolve().parent / 'glossary.json'
@@ -57,6 +59,10 @@ app.config.update(MAX_CONTENT_LENGTH=1024 * 1024, SESSION_COOKIE_HTTPONLY=True,
 STARTED = time.time()
 PORT = 8787
 ORIGIN = f'http://127.0.0.1:{PORT}'
+LAN_HOST = os.environ.get('PRIVATE_CHAT_LAN_HOST')
+ALLOWED_HOSTS = {f'127.0.0.1:{PORT}'}
+if LAN_HOST:
+    ALLOWED_HOSTS.add(f'{LAN_HOST}:{PORT}')
 lock = threading.RLock()
 glossary_lock = threading.Lock()
 health_lock = threading.Lock()
@@ -137,15 +143,21 @@ def forget_terms(texts):
         return terms
 
 
+def loopback_request():
+    return request.host == f'127.0.0.1:{PORT}' and request.remote_addr == '127.0.0.1'
+
+
 @app.before_request
 def local_boundary():
-    if request.host != f'127.0.0.1:{PORT}':
+    if request.host not in ALLOWED_HOSTS:
         return jsonify(error=f'Open {ORIGIN} to use Privacy Chat.'), 403
     if request.method not in ('GET', 'HEAD', 'OPTIONS'):
-        if request.headers.get('Origin') != ORIGIN or request.headers.get('X-Private-Chat') != '1':
+        if request.headers.get('Origin') != f'http://{request.host}' or request.headers.get('X-Private-Chat') != '1':
             return jsonify(error='This request must come from the local chat page.'), 403
         if not request.is_json:
             return jsonify(error='Expected JSON.'), 415
+    if request.path.startswith(('/api/settings', '/api/glossary')) and not loopback_request():
+        return jsonify(error=f'Open {ORIGIN} on the server to manage settings and remembered terms.'), 403
     if 'owner' not in session:
         session['owner'] = secrets.token_urlsafe(32)
 
@@ -308,6 +320,19 @@ def test_settings():
                    sample=[name for name in names if isinstance(name, str)][:8])
 
 
+@app.get('/static/privacyfilter-companion.zip')
+def companion_download():
+    extension = Path(__file__).resolve().parent / 'extension'
+    archive = BytesIO()
+    with ZipFile(archive, 'w', ZIP_DEFLATED) as package:
+        for asset in sorted(extension.rglob('*')):
+            if asset.is_file() and asset.suffix in {'.html', '.js', '.json', '.png'}:
+                package.write(asset, Path('extension') / asset.relative_to(extension))
+    archive.seek(0)
+    return send_file(archive, mimetype='application/zip', as_attachment=True,
+                     download_name='privacyfilter-companion.zip')
+
+
 @app.get('/')
 def index():
     return send_from_directory(app.static_folder, 'index.html')
@@ -358,13 +383,13 @@ def delete_chat(chat_id):
     return jsonify(ok=True)
 
 
-def redact_job(chat_id, generation, original, vault, history, review=False):
+def redact_job(chat_id, generation, original, vault, history, review=False, use_glossary=True):
     def progress(message):
         with lock:
             chat = chats.get(chat_id)
             if chat and chat['generation'] == generation:
                 chat['progress'] = message
-    glossary = load_glossary()
+    glossary = load_glossary() if use_glossary else []
     try:
         candidate, cloud_history, redacted, outbound = prepare(original, vault, history, progress,
                                                                glossary=glossary)
@@ -422,7 +447,8 @@ def prepare_chat(chat_id):
         review = bool(body.get('review'))
         chat['generation'] += 1
         chat.update(state='filtering', progress='Checking your message locally…', error=None, pending=None, review=review)
-        executor.submit(redact_job, chat_id, chat['generation'], original, chat['vault'], chat['history'], review)
+        executor.submit(redact_job, chat_id, chat['generation'], original, chat['vault'], chat['history'], review,
+                        use_glossary=loopback_request())
         return jsonify(view(chat)), 202
 
 
@@ -445,7 +471,8 @@ def mark(chat_id):
                     progress='Review before sending')
         # Remember what the user just flagged, so this value is hidden
         # automatically in every future message, in this chat and new ones.
-        remember_term(body.get('text'), body.get('kind'))
+        if loopback_request():
+            remember_term(body.get('text'), body.get('kind'))
         return jsonify(view(chat))
 
 
