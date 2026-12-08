@@ -73,10 +73,34 @@ MUST_CONCEAL_LABELLED = [
     ('quoted password', 'the password was "Tr0ub4dor&3" on first login', 'Tr0ub4dor&3'),
 ]
 
+# The name in a greeting and under a sign-off. Measured on a real covering
+# email: the local model lost both, so neither is left to its judgement.
+MUST_CONCEAL_NAMES = [
+    ('greeting', 'Hi Rebecca,' + chr(10) + chr(10) + 'Please find the report attached.', 'Rebecca'),
+    ('greeting, full name', 'Dear Margaret Ellsworth,' + chr(10) + 'The report is attached.',
+     'Margaret Ellsworth'),
+    ('good morning', 'Good morning Priya,' + chr(10) + 'As discussed.', 'Priya'),
+    ('sign-off', 'Kind regards,' + chr(10) + chr(10) + 'Richard King' + chr(10) + 'Tester',
+     'Richard King'),
+    ('sign-off, one name', 'Thanks,' + chr(10) + 'Rebecca' + chr(10), 'Rebecca'),
+    ('sign-off, no comma', 'Regards' + chr(10) + chr(10) + 'Aaron Keller' + chr(10), 'Aaron Keller'),
+    ('quoted reply', '> Hi Rebecca,' + chr(10), 'Rebecca'),
+]
+
 # Ordinary report prose. None of it may be concealed by a shape rule: a value
 # in the vault is masked everywhere in the message and Review can only ever
 # hide more, never give a word back.
 MUST_SURVIVE = [
+    # A greeting that names nobody, and a finding heading whose first word is
+    # capitalised by grammar. "Exposed application secrets" once put "Exposed"
+    # in the vault as a client name, masking every "exposed" in the email.
+    'Hi team,' + chr(10) + 'The report is attached.',
+    'Hi All,' + chr(10) + 'Please review the findings.',
+    'Hi there,' + chr(10) + 'Please review the findings.',
+    'Exposed application secrets were identified in the response.',
+    '- Exposed application secrets - Stripe keys were identified.',
+    'Internal application logs were reviewed for unauthorised activity.',
+    'The exposed configuration file disclosed database credentials.',
     'The password policy requires complexity and rotation every 90 days.',
     'Password reuse across the account self-service portal was observed.',
     "The account holder's name was disclosed in the response body.",
@@ -127,6 +151,13 @@ print('Credential values caught through their label:')
 for name, text, literal in MUST_CONCEAL_LABELLED:
     vault, redacted = conceal(text)
     check(name, literal not in redacted, 'left in clear')
+
+print()
+print('Names in a greeting or under a sign-off:')
+for name, text, literal in MUST_CONCEAL_NAMES:
+    vault, redacted = conceal(text)
+    stored = {value.strip() for value in vault.values.values()}
+    check(name, literal in stored, 'got ' + repr(sorted(stored)))
 
 print()
 print('A PEM private key block:')

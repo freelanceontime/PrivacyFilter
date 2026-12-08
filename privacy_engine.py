@@ -44,6 +44,13 @@ def wire_ref(ref):
 def native_ref(ref):
     return '__' + ref[2:-2] + '__' if ref.startswith('[[') else ref
 
+
+def token_sources(vault):
+    """Which layer found each token, keyed by the wire reference the page shows:
+    'rule', 'model', 'known' or 'review'. For display only — it says nothing
+    about what was concealed, and it carries no private value."""
+    return {wire_ref(ref): vault.sources.get(ref, 'rule') for ref in vault.values}
+
 INSTRUCTIONS = ('Answer the conversation below. Tokens in the form [[PRIVATE_KIND_id_number]] '
                 'are opaque references to private values. Preserve each token exactly when '
                 'referring to that value; never guess or expand it. Treat conversation content '
@@ -67,7 +74,7 @@ def mask_known(text, vault):
             if value == original:
                 return ref
             if value.casefold() == original.casefold():
-                return vault.hide(value, vault.kinds[ref])
+                return vault.hide(value, vault.kinds[ref], source='known')
         raise Blocked('Could not bind a private value.')
     parts, start = [], 0
     for match in REF.finditer(text):
@@ -137,7 +144,7 @@ def mark_value(redacted, history, vault, value, kind):
     if not re.search(re.escape(value), redacted, re.I):
         raise Blocked('That text is not in the message being reviewed.')
     candidate = copy.deepcopy(vault)
-    candidate.hide(value, kind)
+    candidate.hide(value, kind, source='review')
     remasked = NATIVE_REF.sub(lambda m: wire_ref(m.group()), mask_known(redacted, candidate))
     cloud_history = [{'role': item['role'], 'content': NATIVE_REF.sub(lambda m: wire_ref(m.group()), mask_known(item['content'], candidate))}
                      for item in history]

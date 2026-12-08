@@ -6,6 +6,9 @@ let current = null;
 let connected = false;
 let selectedComparison = null;
 let polling = false;
+// How many values were hidden when a re-check started, so the finished pass can
+// report what it added. Null means no re-check is in flight.
+let recheckFrom = null;
 let creating = false;
 
 async function api(path, body, method = 'POST') {
@@ -245,23 +248,38 @@ function alignToOriginal(original, redacted) {
   return out;
 }
 
+// Which layer found each token. The local AI's finds are underlined, so one
+// look at Side by side says what the deterministic rules missed and the model
+// caught — and, over time, which misses are worth a new rule.
+const SOURCE_LABEL = {
+  rule: 'caught by a local rule',
+  model: 'caught by the local AI',
+  known: 'already hidden earlier in this chat',
+  review: 'marked by you before sending',
+};
+const sourceOf = (sources, ref) =>
+  Object.hasOwn(SOURCE_LABEL, sources?.[ref]) ? sources[ref] : 'rule';
+
 // Nodes, never HTML: a private value could otherwise carry markup into the page.
-function paintSpans(target, spans) {
+function paintSpans(target, spans, sources) {
   target.replaceChildren();
   for (const span of spans) {
     if (!span.ref) { target.append(document.createTextNode(span.text)); continue; }
-    const mark = node('span', 'hidden-value kind-' + kindOfToken(span.ref), span.text);
+    const kind = kindOfToken(span.ref);
+    const source = sourceOf(sources, span.ref);
+    const mark = node('span', 'hidden-value kind-' + kind + ' source-' + source, span.text);
     mark.dataset.ref = span.ref;
-    mark.title = kindOfToken(span.ref).toUpperCase() + ' — hidden before sending';
+    mark.title = kind.toUpperCase() + ' — hidden before sending, ' + SOURCE_LABEL[source];
     target.append(mark);
   }
 }
 
 // The redacted side: every token coloured by its kind, carrying the same ref as
 // the value it replaced so hovering either one highlights the pair.
-function paintRedacted(target, text) {
+function paintRedacted(target, text, sources) {
   paintSpans(target, splitOnTokens(text).map(part =>
-    part.token === undefined ? {text: part.literal, ref: null} : {text: part.token, ref: part.token}));
+    part.token === undefined ? {text: part.literal, ref: null} : {text: part.token, ref: part.token}),
+    sources);
 }
 
 function showComparison(data) {
@@ -269,20 +287,22 @@ function showComparison(data) {
   if (!data) return;
   const original = data.original ?? data.text ?? '';
   const redacted = data.redacted ?? null;
+  const sources = data.sources ?? {};
   const aligned = redacted ? alignToOriginal(original, redacted) : null;
-  if (aligned) paintSpans($('original-text'), aligned);
+  if (aligned) paintSpans($('original-text'), aligned, sources);
   else $('original-text').textContent = original;
-  if (redacted) paintRedacted($('redacted-text'), redacted);
+  if (redacted) paintRedacted($('redacted-text'), redacted, sources);
   else $('redacted-text').textContent = 'Checking locally…';
-  if (data.outbound) paintRedacted($('outbound-text'), data.outbound);
+  if (data.outbound) paintRedacted($('outbound-text'), data.outbound, sources);
   else $('outbound-text').textContent = 'No message has been sent.';
-  showLegend(redacted);
+  showLegend(redacted, sources);
 }
 
 // Only the kinds this message actually contains, so the legend stays short.
-function showLegend(redacted) {
+function showLegend(redacted, sources) {
   const box = $('compare-legend');
-  const kinds = [...new Set([...(redacted || '').matchAll(TOKEN)].map(m => kindOfToken(m[0])))];
+  const tokens = [...(redacted || '').matchAll(TOKEN)].map(match => match[0]);
+  const kinds = [...new Set(tokens.map(kindOfToken))];
   box.replaceChildren();
   box.hidden = !kinds.length;
   for (const kind of kinds.sort()) {
@@ -290,6 +310,12 @@ function showLegend(redacted) {
     const swatch = document.createElement('i');
     swatch.className = 'hidden-value kind-' + kind;
     row.append(swatch, document.createTextNode(kind.toUpperCase()));
+    box.append(row);
+  }
+  // Explain the underline, but only when this message actually has one.
+  if (tokens.some(token => sourceOf(sources, token) === 'model')) {
+    const row = node('span', 'legend-source');
+    row.append(node('i', 'underline-sample'), document.createTextNode('CAUGHT BY LOCAL AI'));
     box.append(row);
   }
 }
@@ -304,12 +330,22 @@ $('comparison').addEventListener('mouseover', event => {
 $('comparison').addEventListener('mouseleave', () => {
   for (const mark of $('comparison').querySelectorAll('.linked')) mark.classList.remove('linked');
 });
+function releaseRecheck() {
+  $('recheck').disabled = false;
+  $('recheck').classList.remove('busy');
+}
+
 // The redacted text is rendered as nodes, never HTML: a private value could
 // otherwise carry markup into this page.
 function renderReview(chat) {
   const reviewing = chat.state === 'reviewing' && Boolean(chat.pending);
   $('review').hidden = !reviewing;
-  if (!reviewing) return;
+  if (!reviewing) {
+    // A re-check that ended in an error never comes back here, so release the
+    // button rather than leave it spinning for a pass that is over.
+    if (chat.state === 'error') { recheckFrom = null; releaseRecheck(); }
+    return;
+  }
   const text = chat.pending.redacted;
   const target = $('review-text');
   const degraded = chat.pending.degraded;
@@ -320,6 +356,16 @@ function renderReview(chat) {
   }
   const count = chat.pending.references;
   $('review-count').textContent = count === 1 ? '1 private value hidden' : count + ' private values hidden';
+  // A re-check has landed. Say what the extra pass actually achieved, so the
+  // reviewer can judge whether another one is worth waiting for.
+  if (recheckFrom !== null) {
+    const found = count - recheckFrom;
+    $('review-selection').textContent = found > 0
+      ? `Found ${found} more private ${found === 1 ? 'value' : 'values'}. Select anything else that should stay private.`
+      : 'Nothing further found. Select anything it missed to mark it yourself.';
+    recheckFrom = null;
+    releaseRecheck();
+  }
   // Polling re-renders every second; rebuilding unchanged text would drop the
   // selection the reviewer is about to mark.
   if (target.dataset.rendered === text) return;
@@ -598,6 +644,77 @@ $('collapse').onclick = () => {
   try { localStorage.setItem('sidebar', sidebarCollapsed ? 'collapsed' : ''); } catch {}
 };
 $('compare-toggle').onchange = () => { selectedComparison = null; render(); };
+
+// Side by side starts at a readable column, but a long redacted line is easier
+// to compare wide. Drag the panel's right edge, or focus it and use the arrow
+// keys. The panel stays centred by growing from both edges at once, so the
+// handle tracks the pointer exactly. The chosen width is kept in this browser.
+const COMPARE_DEFAULT = 950;
+const COMPARE_MIN = 560;
+
+// The widest the panel can be without overflowing the scrolling area it sits in.
+function compareLimit() {
+  const area = document.querySelector('.scroll-area');
+  const styles = getComputedStyle(area);
+  return Math.max(COMPARE_MIN, Math.round(
+    area.clientWidth - parseFloat(styles.paddingLeft) - parseFloat(styles.paddingRight)));
+}
+
+// Apply a width, clamped to what fits now. `save` records it as the preference;
+// a clamp forced by a small window must not overwrite a wider choice, so
+// re-applying on resize passes false and the preference survives.
+function applyCompareWidth(width, save) {
+  const limit = compareLimit();
+  const value = Math.round(Math.min(Math.max(width, COMPARE_MIN), limit));
+  document.documentElement.style.setProperty('--compare-width', value + 'px');
+  const handle = $('compare-resize');
+  handle.setAttribute('aria-valuenow', value);
+  handle.setAttribute('aria-valuemin', COMPARE_MIN);
+  handle.setAttribute('aria-valuemax', limit);
+  if (save) { try { localStorage.setItem('compare-width', String(value)); } catch {} }
+  return value;
+}
+
+let comparePreference = COMPARE_DEFAULT;
+try { comparePreference = Number(localStorage.getItem('compare-width')) || COMPARE_DEFAULT; } catch {}
+applyCompareWidth(comparePreference, false);
+window.addEventListener('resize', () => applyCompareWidth(comparePreference, false));
+
+$('compare-resize').addEventListener('pointerdown', event => {
+  const handle = $('compare-resize');
+  event.preventDefault();
+  handle.setPointerCapture(event.pointerId);
+  // The panel is centred in a container that does not move while it grows, so
+  // its centre is fixed for the whole drag: width is twice the gap to it.
+  const panel = $('comparison');
+  const centre = panel.getBoundingClientRect().left + panel.offsetWidth / 2;
+  const move = moved => { comparePreference = applyCompareWidth((moved.clientX - centre) * 2, false); };
+  const stop = () => {
+    handle.removeEventListener('pointermove', move);
+    handle.removeEventListener('pointerup', stop);
+    handle.removeEventListener('pointercancel', stop);
+    document.body.classList.remove('resizing');
+    applyCompareWidth(comparePreference, true);
+  };
+  document.body.classList.add('resizing');
+  handle.addEventListener('pointermove', move);
+  handle.addEventListener('pointerup', stop);
+  handle.addEventListener('pointercancel', stop);
+});
+
+$('compare-resize').addEventListener('keydown', event => {
+  const step = event.shiftKey ? 120 : 40;
+  const current = $('comparison').offsetWidth;
+  const next = {ArrowLeft: current - step, ArrowRight: current + step,
+                Home: COMPARE_MIN, End: compareLimit()}[event.key];
+  if (next === undefined) return;
+  event.preventDefault();
+  comparePreference = applyCompareWidth(next, true);
+});
+
+$('compare-resize').addEventListener('dblclick', () => {
+  comparePreference = applyCompareWidth(COMPARE_DEFAULT, true);
+});
 $('setup-button').onclick = () => { updateSetup(); askStatus(); $('setup').showModal(); };
 $('close-setup').onclick = () => $('setup').close();
 $('cancel').onclick = async () => {
@@ -648,6 +765,24 @@ $('mark-selection').onclick = async () => {
     error(''); render();
   } catch (e) { error(e.message); }
 };
+// Another pass by the local model over the same message. Everything already
+// hidden is masked out before the model is asked again, so it can only add —
+// and so it reads a shorter message, which is why a second pass finds more.
+$('recheck').onclick = async () => {
+  const chat = chats.get(current); if (!chat?.pending) return;
+  $('recheck').disabled = true;
+  $('recheck').classList.add('busy');
+  recheckFrom = chat.pending.references;
+  try {
+    Object.assign(chat, await api(`chats/${chat.id}/recheck`, {}));
+    error(''); render();
+  } catch (e) {
+    recheckFrom = null;
+    $('recheck').disabled = false;
+    $('recheck').classList.remove('busy');
+    error(e.message);
+  }
+};
 $('approve').onclick = async () => {
   const chat = chats.get(current); if (!chat?.pending) return;
   try {
@@ -680,6 +815,60 @@ $('theme').onchange = () => {
   try { localStorage.setItem('theme', $('theme').value); } catch {}
 };
 
+// The model list the service last reported, so reopening settings or saving
+// does not blank the dropdown while a fresh list is on its way.
+let detectedModels = [];
+
+// Fill the model dropdown. The saved model is always selectable even when the
+// service does not list it: a dropdown that quietly dropped it would change
+// which model runs the moment someone pressed Save.
+function setModelOptions(names, current) {
+  const select = $('ai-model');
+  const listed = (Array.isArray(names) ? names : []).filter(name => typeof name === 'string' && name);
+  const options = current && !listed.includes(current) ? [...listed, current] : listed;
+  select.replaceChildren();
+  for (const name of options) {
+    const option = document.createElement('option');
+    option.value = name;
+    // textContent, never HTML: these names come from the model service.
+    option.textContent = listed.includes(name) ? name : name + ' — not installed';
+    select.append(option);
+  }
+  if (!options.length) {
+    const option = document.createElement('option');
+    option.value = '';
+    option.textContent = 'No models detected';
+    select.append(option);
+  }
+  select.value = options.includes(current) ? current : (options[0] ?? '');
+}
+
+// Ask the service at the address currently typed, not the saved one, so the
+// list follows an address being changed before anything is saved.
+async function loadModels(keep) {
+  const chosen = keep ?? $('ai-model').value;
+  const hint = $('model-hint');
+  hint.textContent = 'Looking for installed models…';
+  try {
+    const data = await api('models', {local_ai: $('ai-url').value,
+                                      allow_remote_ai: $('ai-remote').checked,
+                                      ai_auth_token: $('ai-token').value});
+    detectedModels = Array.isArray(data.models) ? data.models : [];
+    setModelOptions(detectedModels, chosen);
+    hint.textContent = detectedModels.length
+      ? `${detectedModels.length} model${detectedModels.length === 1 ? '' : 's'} on this service. ` +
+        'Saving makes the chosen one the default for new messages.'
+      : 'That service reports no installed models.';
+    if (chosen && !detectedModels.includes(chosen)) {
+      hint.textContent += ` ${chosen} is not installed there.`;
+    }
+  } catch (problem) {
+    detectedModels = [];
+    setModelOptions([], chosen);
+    hint.textContent = `${problem.message} Keeping the saved model.`;
+  }
+}
+
 // The model's address is configuration, not page state: show what the server is
 // actually using, and say which it is — a remote model sees text before it is
 // filtered.
@@ -689,7 +878,7 @@ function showSettings(data) {
   $('setup-local-ai').textContent = `${address} · ${data.local_model}`;
   $('remote-note').hidden = !data.remote;
   $('ai-url').value = data.local_ai || '';
-  $('ai-model').value = data.local_model || '';
+  setModelOptions(detectedModels, data.local_model || '');
   $('ai-remote').checked = Boolean(data.allow_remote_ai);
   $('instructions').value = data.instructions || '';
   $('detector-prompt').value = data.detector_prompt || '';
@@ -825,7 +1014,14 @@ $('settings-button').onclick = async () => {
   try { showSettings(await api('settings', null, 'GET')); } catch (e) { settingsStatus(e.message, true); }
   loadGlossary();
   $('settings').showModal();
+  loadModels();  // after the dialog is up: the list arrives when the service answers
 };
+// A different address, network rule or token means a different set of models.
+// Refresh on change rather than on every keystroke, and keep whatever is
+// selected so retyping an address does not pick a model for the user.
+for (const field of ['ai-url', 'ai-remote', 'ai-token']) {
+  $(field).addEventListener('change', () => loadModels());
+}
 $('close-settings').onclick = () => $('settings').close();
 $('save-settings').onclick = async () => {
   settingsStatus('Saving…');

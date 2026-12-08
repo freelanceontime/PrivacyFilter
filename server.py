@@ -47,7 +47,7 @@ def load_config():
 
 load_config()
 import privacy_engine
-from privacy_engine import Blocked, detector, mark_value, prepare, restore
+from privacy_engine import Blocked, detector, mark_value, prepare, restore, token_sources
 
 # Python modules here are imported once at start, so a pull that changes this
 # file only takes effect after a restart. Update Private Chat.cmd does that.
@@ -237,6 +237,62 @@ def requested(body):
     return endpoint, model, allow_remote, token.strip(), guidance, prompt
 
 
+def requested_endpoint(body):
+    """Validate just the service address and token, for listing the models it
+    has before one has been chosen. Same approval rule as a settings save: a
+    routable host is refused unless remote access is deliberately enabled, and
+    then only over TLS."""
+    endpoint = str(body.get('local_ai') or '').strip().rstrip('/')
+    if not endpoint or len(endpoint) > 300:
+        raise Blocked('Enter the address of the model service.')
+    was = os.environ.get('PI_PRIVACY_ALLOW_REMOTE', '')
+    os.environ['PI_PRIVACY_ALLOW_REMOTE'] = '1' if body.get('allow_remote_ai') else ''
+    try:
+        endpoint = detector.approved_endpoint(endpoint)
+    finally:
+        os.environ['PI_PRIVACY_ALLOW_REMOTE'] = was
+    token = body.get('ai_auth_token')
+    if not isinstance(token, str) or not token.strip():
+        token = os.environ.get('PI_PRIVACY_AUTH_TOKEN', '')  # blank means "the saved one"
+    if len(token) > 500:
+        raise Blocked('That token is too long.')
+    return endpoint, token.strip()
+
+
+def installed_models(endpoint, token=None, timeout=6):
+    """The model names this service reports. Sorted and de-duplicated so the
+    settings list is stable between openings; a name is dropped unless it is a
+    plausible string, since it is shown in the page. A token of None means the
+    saved one, matching auth_header."""
+    probe = urllib.request.Request(endpoint + '/api/tags',
+                                   headers={'ngrok-skip-browser-warning': 'true',
+                                            **detector.auth_header(token)})
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(probe, timeout=timeout) as response:
+        payload = json.load(response)
+    listed = payload.get('models') if isinstance(payload, dict) else None
+    names = [item.get('name') for item in listed or [] if isinstance(item, dict)]
+    return sorted({name for name in names if isinstance(name, str) and 0 < len(name) <= 120})
+
+
+@app.post('/api/models')
+def list_models():
+    """What the settings dropdown offers. Deliberately takes the address from
+    the body rather than the saved configuration, so the list follows the
+    address being typed before anything is saved."""
+    body = request.get_json(silent=True)
+    try:
+        endpoint, token = requested_endpoint(body if isinstance(body, dict) else {})
+    except Blocked as error:
+        return jsonify(error=str(error)), 422
+    try:
+        return jsonify(models=installed_models(endpoint, token))
+    except urllib.error.HTTPError as error:
+        return jsonify(error=f'The model service answered {error.code}.'), 502
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+        return jsonify(error='Could not reach that address.'), 502
+
+
 # A short-lived cache: the page asks often, and the probe must not become a
 # second source of load on the model service. Deliberately outside the chat
 # lock, so a slow or dead endpoint cannot stall the rest of the app.
@@ -250,11 +306,8 @@ def probe_model(timeout=2.5):
     except Blocked as error:
         return {'endpoint': detector.configured_local_endpoint(), 'model': model,
                 'reachable': False, 'installed': None, 'reason': str(error)}
-    probe = urllib.request.Request(endpoint + '/api/tags',
-                                   headers={'ngrok-skip-browser-warning': 'true', **detector.auth_header()})
     try:
-        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(probe, timeout=timeout) as response:
-            names = [item.get('name') for item in json.load(response).get('models', [])]
+        names = installed_models(endpoint, timeout=timeout)
     except Exception:
         return {'endpoint': endpoint, 'model': model, 'reachable': False, 'installed': None,
                 'reason': 'The filtering service is not responding.'}
@@ -306,12 +359,8 @@ def test_settings():
         endpoint, model, _allow, token, _guidance, _prompt = requested(body if isinstance(body, dict) else {})
     except Blocked as error:
         return jsonify(error=str(error)), 422
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    probe = urllib.request.Request(endpoint + '/api/tags',
-                                   headers={'ngrok-skip-browser-warning': 'true', **detector.auth_header(token)})
     try:
-        with opener.open(probe, timeout=10) as response:
-            names = [item.get('name') for item in json.load(response).get('models', [])]
+        names = installed_models(endpoint, token, timeout=10)
     except urllib.error.HTTPError as error:
         return jsonify(error=f'The model service answered {error.code}.'), 502
     except (urllib.error.URLError, TimeoutError, OSError, ValueError):
@@ -401,7 +450,8 @@ def redact_job(chat_id, generation, original, vault, history, review=False, use_
             chat.update(vault=candidate, state='reviewing' if review else 'prepared',
                         progress='Review before sending' if review else 'Ready to send',
                         pending={'id': turn_id, 'original': original, 'redacted': redacted,
-                                 'outbound': outbound, 'references': len(candidate.values)},
+                                 'outbound': outbound, 'references': len(candidate.values),
+                                 'sources': token_sources(candidate)},
                         staged_history=cloud_history)
     except Exception as error:
         reason = str(error) if isinstance(error, Blocked) else 'Local filtering failed.'
@@ -428,7 +478,7 @@ def redact_job(chat_id, generation, original, vault, history, review=False, use_
                         progress='The local model could not check this — review it before sending',
                         pending={'id': turn_id, 'original': original, 'redacted': redacted,
                                  'outbound': outbound, 'references': len(candidate.values),
-                                 'degraded': reason},
+                                 'sources': token_sources(candidate), 'degraded': reason},
                         staged_history=cloud_history)
 
 
@@ -452,6 +502,33 @@ def prepare_chat(chat_id):
         return jsonify(view(chat)), 202
 
 
+@app.post('/api/chats/<chat_id>/recheck')
+def recheck(chat_id):
+    """Ask the local model to look at the message under review a second time.
+
+    Additive by construction, like marking: the re-run starts from the vault as
+    it stands, so every value already hidden is passed back in as known and
+    masked out before the model is asked. The model therefore spends its
+    attention on what is left, which is why a second pass finds more — and
+    nothing it fails to find again can be revealed, because this never removes
+    a value. The vault is only replaced if the new pass succeeds.
+    """
+    with lock:
+        chat = owned(chat_id)
+        if not chat:
+            return jsonify(error='Chat expired.'), 404
+        if chat['state'] != 'reviewing' or not chat['pending']:
+            return jsonify(error='There is no message waiting to be reviewed.'), 409
+        # The pending message is deliberately left in place: a failed re-check
+        # must not cost the user the message they were part way through
+        # reviewing.
+        chat['generation'] += 1
+        chat.update(state='filtering', progress='Checking the message again locally…', error=None)
+        executor.submit(redact_job, chat_id, chat['generation'], chat['pending']['original'],
+                        chat['vault'], chat['history'], True, use_glossary=loopback_request())
+        return jsonify(view(chat)), 202
+
+
 @app.post('/api/chats/<chat_id>/mark')
 def mark(chat_id):
     with lock:
@@ -466,7 +543,8 @@ def mark(chat_id):
                 body.get('text'), body.get('kind'))
         except Blocked as error:
             return jsonify(error=str(error)), 422
-        chat['pending'].update(redacted=redacted, outbound=outbound, references=len(candidate.values))
+        chat['pending'].update(redacted=redacted, outbound=outbound, references=len(candidate.values),
+                               sources=token_sources(candidate))
         chat.update(vault=candidate, staged_history=cloud_history,
                     progress='Review before sending')
         # Remember what the user just flagged, so this value is hidden
@@ -634,7 +712,8 @@ def reply(chat_id):
             return jsonify(error=str(error)), 422
         pending = chat['pending']
         chat['messages'].extend([
-            {'role': 'user', 'text': pending['original'], 'redacted': pending['redacted'], 'outbound': pending['outbound']},
+            {'role': 'user', 'text': pending['original'], 'redacted': pending['redacted'],
+             'outbound': pending['outbound'], 'sources': pending.get('sources', {})},
             {'role': 'assistant', 'text': display}])
         chat['history'] = chat.pop('staged_history') + [{'role': 'assistant', 'content': raw}]
         chat.update(state='idle', progress='Done — private details restored in the reply', pending=None, error=None)

@@ -195,8 +195,13 @@ class Vault:
     occurrences: list = field(default_factory=list, repr=False)
     namespace: str = field(default_factory=lambda: secrets.token_hex(6))
     review: object = field(default=None, repr=False, compare=False)
+    # Which layer found each reference: 'rule' (a deterministic pattern),
+    # 'model' (the local model), 'known' (already in the vault, or a remembered
+    # glossary term) or 'review' (marked by hand). Presentation only: nothing
+    # here decides what is concealed, and a missing entry is not a failure.
+    sources: dict = field(default_factory=dict, repr=False)
 
-    def hide(self, value, kind='VALUE', location=''):
+    def hide(self, value, kind='VALUE', location='', source='rule'):
         if not isinstance(value, str) or kind not in KINDS:
             raise Blocked('Invalid local reference.')
         if self.review is not None:
@@ -213,6 +218,9 @@ class Vault:
             ref = f'__PRIVATE_{kind}_{self.namespace}_{len(self.values) + 1:04d}__'
             self.values[ref] = value
             self.kinds[ref] = kind
+        # First finder keeps the credit: a value already concealed cannot be
+        # found again by a later layer, so a second claim is a re-bind.
+        self.sources.setdefault(ref, source)
         self.occurrences.append({'ref': ref, 'location': location})
         return ref
 
@@ -422,6 +430,19 @@ VENDOR_SECRET_RE = (
     r')')
 
 
+# A greeting or sign-off does not always name a person. These stand in a name's
+# place and identify nobody, so hiding one would only cost the sentence its
+# sense. Matched whole and case-insensitively, so a real "Mr Allgood" is safe.
+GENERIC_SALUTATION = frozenset({
+    'all', 'again', 'both', 'colleagues', 'everybody', 'everyone', 'folks',
+    'friends', 'guys', 'madam', 'sir', 'sirs', 'team', 'there', 'you',
+})
+
+
+def is_not_generic_salutation(value):
+    return value.strip().casefold() not in GENERIC_SALUTATION
+
+
 def is_not_vendor_secret(value):
     """A vendor key can be shaped like a reverse-domain application id:
     SendGrid issues SG.<id>.<mac>, which the CLIENT rule below reads as one and
@@ -533,6 +554,11 @@ def redact_text(text, vault, known=(), model=None, local_call=ollama_json,
     if not isinstance(text, str) or len(text) > 12000 or '__PRIVATE_' in text:
         raise Blocked('Input too large or contains reserved reference syntax.')
     entities = list(known)
+    # Which layer found each value, keyed by the text itself. A value a rule
+    # catches is replaced by a marker before the model is asked, so the same
+    # text cannot be claimed twice and first writer wins. Presentation only.
+    found_by = {entity['text'].casefold(): 'known' for entity in entities
+                if isinstance(entity, dict) and isinstance(entity.get('text'), str)}
     # Each rule is (kind, pattern) or (kind, pattern, accept). A rule whose
     # alphabet alone would also describe ordinary text supplies accept, a
     # predicate on the matched value, instead of trying to encode the judgement
@@ -624,7 +650,18 @@ def redact_text(text, vault, known=(), model=None, local_call=ollama_json,
                    r'Corporation|Corp\.?|Company|Co\.?|GmbH|AG|S\.A\.?))\b'),
         # A capitalised name immediately describing a concrete application is
         # a named client system; a role label on its own remains public.
-        ('CLIENT', r'\b([A-Z][\w&\x27.-]*(?:\s+[A-Z][\w&\x27.-]*){0,4})'
+        #
+        # Split in two by how the capital is earned. Two or more capitalised
+        # words are a name wherever they sit. A single capitalised word is only
+        # a name when something else already opened the sentence: at the start
+        # of a line, a bullet or a sentence, English capitalises by grammar, and
+        # a heading such as "Exposed application secrets" is not a client.
+        # Measured: that heading put "Exposed" in the vault as a CLIENT, which
+        # then masked every "exposed" in a covering email and left the prose
+        # unreadable — and Review cannot give a word back.
+        ('CLIENT', r'\b([A-Z][\w&\x27.-]*(?:\s+[A-Z][\w&\x27.-]*){1,4})'
+                   r'(?=\s+(?:web\s+)?(?:application|app|portal|platform|system|service)\b)'),
+        ('CLIENT', r'(?<=[a-z]\s)([A-Z][\w&\x27.-]*)'
                    r'(?=\s+(?:web\s+)?(?:application|app|portal|platform|system|service)\b)'),
         # A capitalised multi-word name ending in a system/product descriptor is
         # a named client system ("Helix Billing System", "Vega Payment Gateway",
@@ -640,6 +677,24 @@ def redact_text(text, vault, known=(), model=None, local_call=ollama_json,
                    r'(?:Gateway|Platform|Portal|Pipeline|Engine|Dashboard|Console|'
                    r'Suite|Hub|Datastore|Warehouse|Exchange|Ledger|Registry|'
                    r'System|Service|App|Application))\b'),
+        # The name in a greeting and the name under a sign-off. Both are
+        # unambiguous positions, and both are where a covering email was
+        # measured losing its names: "Hi Rebecca" offers the model no other
+        # signal that Rebecca is a person, and a sign-off sits past the body it
+        # has been busy reading. A name is the whole point of this tool, so
+        # neither position is left to the model's judgement.
+        # Scoped (?i:...) groups, never a global flag: [A-Z] has to keep
+        # meaning a capital, or "Hi there" would read as a name.
+        ('PERSON', r'(?m)^[ \t>]*(?i:hi|hey|hello|dear|good\s+(?:morning|afternoon|evening))'
+                   r'[ \t]+([A-Z][\w\x27-]*(?:[ \t]+[A-Z][\w\x27-]*){0,2})',
+         is_not_generic_salutation),
+        ('PERSON', r'(?m)^[ \t>]*(?i:kind\s+regards|best\s+regards|warm\s+regards|warmest\s+regards'
+                   r'|many\s+thanks|thanks\s+again|thank\s+you|thanks|regards|sincerely'
+                   r'|yours\s+(?:sincerely|faithfully|truly)|best\s+wishes|all\s+the\s+best'
+                   r'|cheers|speak\s+soon)'
+                   r'[ \t]*[,.]?[ \t]*\r?\n\s*'
+                   r'([A-Z][\w\x27-]*(?:[ \t]+[A-Z][\w\x27-]*){0,2})',
+         is_not_generic_salutation),
         # A title/honorific before a capitalised word is almost always a
         # specific person. High precision, so it leads the name rules.
         ('PERSON', r'\b(?:Mr|Mrs|Ms|Miss|Mx|Dr|Prof|Professor|Sir|Dame|Lord|Lady)\.?\s+'
@@ -667,6 +722,7 @@ def redact_text(text, vault, known=(), model=None, local_call=ollama_json,
             entity = {'text': value, 'kind': kind}
             if not is_stopword_label(entity) and not is_credential_label(entity)                     and not is_public_product(entity):
                 entities.append(entity)
+                found_by.setdefault(value.casefold(), 'rule')
     def valid_entity(entity):
         return entity_status(entity, text) == 'valid'
     if not all(valid_entity(entity) for entity in entities):
@@ -741,10 +797,13 @@ def redact_text(text, vault, known=(), model=None, local_call=ollama_json,
                     precise = reextract_span(span_text, local_call, model, on_progress=on_progress)
                     accepted.extend(precise if precise is not None else [{'text': span_text, 'kind': 'VALUE'}])
                 public = {term.casefold() for term in public_terms}
-                entities.extend(e for e in accepted
-                                if e['text'].casefold() not in public
-                                and not is_public_role_label(e) and not is_stopword_label(e)
-                                and not is_credential_label(e) and not is_public_product(e))
+                kept = [e for e in accepted
+                        if e['text'].casefold() not in public
+                        and not is_public_role_label(e) and not is_stopword_label(e)
+                        and not is_credential_label(e) and not is_public_product(e)]
+                entities.extend(kept)
+                for entity in kept:
+                    found_by.setdefault(entity['text'].casefold(), 'model')
                 break
         if attempt:
             raise Blocked('Invalid or hallucinated local entity after retry; cloud request blocked.')
@@ -776,6 +835,9 @@ def redact_text(text, vault, known=(), model=None, local_call=ollama_json,
                     or is_public_product(candidate) or is_credential_label(candidate)):
                 continue
             entities.append(candidate)
+            # The acronym rule is deterministic, whichever layer found the full
+            # name it sits beside.
+            found_by.setdefault(acronym.casefold(), 'rule')
             boundary_terms.add(acronym.casefold())
 
     # Compute spans on the ORIGINAL input. Merge overlaps to avoid partial credential leaks.
@@ -791,27 +853,34 @@ def redact_text(text, vault, known=(), model=None, local_call=ollama_json,
             start, end = match.span()
             if is_generic_finding_title_match(entity, start, end, title_spans):
                 continue
+            source = found_by.get(entity['text'].casefold(), 'rule')
             for left, right in protected:
                 if right <= start:
                     continue
                 if left >= end:
                     break
                 if start < left and text[start:left].strip():
-                    spans.append((start, left, entity['kind']))
+                    spans.append((start, left, entity['kind'], source))
                 start = max(start, right)
             if start < end and text[start:end].strip():
-                spans.append((start, end, entity['kind']))
+                spans.append((start, end, entity['kind'], source))
     spans.sort(key=lambda x: (x[0], -x[1]))
     merged = []
-    for start, end, kind in spans:
+    for start, end, kind, source in spans:
         if merged and start < merged[-1][1]:
-            old_start, old_end, old_kind = merged[-1]
-            merged[-1] = (old_start, max(old_end, end), old_kind if end <= old_end else 'VALUE')
+            old_start, old_end, old_kind, old_source = merged[-1]
+            # A merged span can cover text two layers each found part of. An
+            # underline claims the model found the whole span, so only keep that
+            # claim where the sources agree; otherwise fall back to the
+            # deterministic label rather than overstate the model.
+            merged[-1] = (old_start, max(old_end, end),
+                          old_kind if end <= old_end else 'VALUE',
+                          old_source if (end <= old_end or old_source == source) else 'rule')
         else:
-            merged.append((start, end, kind))
+            merged.append((start, end, kind, source))
     parts, last = [], 0
-    for start, end, kind in merged:
-        parts.extend([text[last:start], vault.hide(text[start:end], kind)])
+    for start, end, kind, source in merged:
+        parts.extend([text[last:start], vault.hide(text[start:end], kind, source=source)])
         last = end
     parts.append(text[last:])
     result = ''.join(parts)

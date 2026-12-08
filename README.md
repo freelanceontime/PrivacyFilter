@@ -33,7 +33,12 @@ that PC must be on the same LAN or a trusted VPN that can reach it. Original tex
 reaches that model via HTTP; it is not on-device inference in the Chrome tab.
 
 Change it in **Settings** in the sidebar (address, model, remote access, token,
-and light/dark appearance). Saving applies immediately to new messages and writes
+and light/dark appearance). **Model** lists what the address above it actually
+has installed, re-reading that list whenever the address, network rule or token
+changes; the model in use stays selectable even when the service no longer lists
+it, marked *not installed*, so saving never switches model behind your back. If
+the address cannot be reached, the saved model is kept rather than cleared.
+Saving applies immediately to new messages and writes
 `config.json` beside the app, which can also be edited directly:
 
 ```json
@@ -128,6 +133,13 @@ select anything the local model missed, choose what kind of value it is, and mar
 Marking only ever hides more, and the rebuilt payload goes through the same
 leak check as a fresh message. Nothing reaches ChatGPT until you choose Send.
 
+The cycle button beside the hidden-value count asks the local model to look at
+the same message again, which often finds more: everything already hidden is
+masked out before the model is asked, so the second pass reads a shorter message
+and spends its attention on what is left. It is additive like marking — the
+re-run starts from what is already hidden, so a value can never be revealed by
+it, including one you marked yourself — and it says how many more it found.
+
 ## What happens to each message
 
 - The local server detects private details using the bridge's regex and local AI.
@@ -143,6 +155,16 @@ leak check as a fresh message. Nothing reaches ChatGPT until you choose Send.
 - In **Side by side**, the left pane is your exact original and the right pane is
   the filtered current message. Expand the full payload to inspect the exact text
   submitted, including instructions and history. Earlier messages are inspectable.
+  Each hidden value is tinted by kind, and **underlined when the local AI caught
+  it** rather than a deterministic rule, so one look shows what the rules missed
+  and the model found — which is how you spot a miss worth turning into a rule.
+  Hovering either pane names the kind and the layer that caught it. The layer is
+  shown for information only; it has no bearing on what is concealed.
+- The Side by side panel starts at a readable column. Drag its right edge to
+  widen it, or focus the edge and use the arrow keys (Shift for larger steps,
+  Home and End for the narrowest and widest that fit). Double-click the edge to
+  return to the default. The width is remembered in this browser, and is capped
+  at what fits the window, so a narrow window never loses a wider choice.
 
 Conversations are text-only. Replies are displayed as plain text to avoid executing
 model-produced HTML or fetching remote images. No attachment parsing, tools,

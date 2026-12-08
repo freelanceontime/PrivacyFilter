@@ -30,7 +30,38 @@
 .hidden-value.kind-value{background:rgba(120,130,145,.24)}
 /* Hovering either side of a pair outlines both. */
 .hidden-value.linked{outline-color:currentColor;filter:brightness(1.12)}
+/* The tint says what kind of value it is; the underline says the local AI
+   found it, where no deterministic rule did. Reading the two together shows
+   which misses are worth turning into a rule. currentColor, so it stays
+   legible on either theme and over every tint above. */
+.hidden-value.source-model{text-decoration:underline;text-decoration-thickness:2px;
+  text-underline-offset:2px;text-decoration-color:currentColor}
 /* A legend of only the kinds present in this message. */
 .compare-legend{display:flex;flex-wrap:wrap;gap:6px 10px;margin:14px 0 0;font-size:9px;letter-spacing:.6px;color:var(--muted)}
 .compare-legend span{display:inline-flex;align-items:center;gap:5px}
 .compare-legend i{width:9px;height:9px;border-radius:3px;display:inline-block}
+.compare-legend i.underline-sample{width:14px;height:0;border-radius:0;border-bottom:2px solid currentColor}
+
+/* Side by side is capped at a readable column by default, but comparing a long
+   redacted line is easier wide. The panel grows from both edges at once so it
+   stays centred and the handle tracks the pointer exactly. Later than the
+   shared .comparison/.manual/.review rule above, so this max-width wins. */
+.comparison{max-width:var(--compare-width,950px);position:relative}
+.compare-resize{position:absolute;top:0;right:0;width:14px;height:100%;cursor:ew-resize;border-radius:0 13px 13px 0;touch-action:none}
+.compare-resize:after{content:"";position:absolute;top:50%;right:4px;width:3px;height:34px;transform:translateY(-50%);border-radius:3px;background:var(--border-strong);opacity:0;transition:opacity .12s}
+.comparison:hover .compare-resize:after,.compare-resize:hover:after,.compare-resize:focus-visible:after{opacity:1}
+.compare-resize:focus-visible{outline:3px solid var(--focus);outline-offset:-2px}
+/* While dragging, keep the resize cursor even as the pointer leaves the handle. */
+body.resizing{cursor:ew-resize;user-select:none}
+/* One column below this width: there is nothing left to widen. */
+@media(max-width:800px){.compare-resize{display:none}}
+/* The global focus ring covers button/a/input/summary; a select needs it too. */
+select:focus-visible{outline:3px solid var(--focus);outline-offset:4px}
+/* Icon-only actions inside a panel heading. */
+.review-heading-right{display:flex;align-items:center;gap:9px}
+.icon-button{border:0;background:transparent;padding:5px;border-radius:8px;color:var(--text-soft);display:grid;place-items:center;line-height:0}
+.icon-button:hover:not(:disabled){background:var(--active);color:var(--text)}
+.icon-button:disabled{opacity:.45;background:transparent;cursor:wait}
+/* Turning while the local model takes another pass. */
+.icon-button.busy .icon{animation:spin .9s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
