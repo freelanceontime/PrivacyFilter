@@ -971,7 +971,18 @@ async function showAdvisory() {
   catch {}
 }
 async function loadGlossary() {
-  try { renderGlossary((await api('glossary', null, 'GET')).terms || []); } catch {}
+  try {
+    const data = await api('glossary', null, 'GET');
+    renderGlossary(data.terms || []);
+    // A glossary the server could not read is reported here. It would otherwise
+    // be printed to a process with no console, where nobody would ever see it.
+    showGlossaryNotice(data.notice);
+  } catch {}
+}
+function showGlossaryNotice(notice) {
+  const box = $('glossary-notice');
+  box.hidden = !notice;
+  box.textContent = notice || '';   // textContent: the message names a file, never a value
 }
 $('glossary-remove').onclick = async () => {
   const texts = [...$('glossary-list').querySelectorAll('.glossary-check:checked')].map(c => c.value);

@@ -8,7 +8,11 @@ __pycache__/
 config.json
 
 # Remembered terms the user has flagged (real client names). Never commit.
+# The spare file a save writes through, and any glossary set aside because it
+# could not be read, hold the same terms and must be ignored just as firmly.
 glossary.json
+glossary.json.writing
+glossary.unreadable-*.json
 
 # Per-machine record of which chat services last worked. Local observation only.
 provider_health.json

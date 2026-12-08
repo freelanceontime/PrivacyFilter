@@ -189,6 +189,18 @@ be the next word of the sentence. Anything else is left to the local model and t
 marked there is remembered on this computer, so a password that recurs across
 reports is caught by name on later messages.
 
+Those remembered terms live in `glossary.json` beside the app, and every change
+to them is a read, a change and a write of the whole file. So the read must not
+discard anything: an entry written by another version, or carrying a kind this
+one does not know, is kept exactly as it was found rather than dropped, because
+a dropped entry would be deleted by that write. A file that cannot be parsed at
+all is moved to `glossary.unreadable-<time>.json` and never written over, and
+the problem is reported in Settings — the server usually runs under `pythonw`,
+which has no console for a printed warning. Saves go to a spare file that is
+then moved into place, so a save interrupted part way through leaves the
+previous glossary rather than an empty one. `tests/glossary_durability_test.py`
+covers these.
+
 Detection is best-effort; neither the local model nor regex guarantees catching
 all private facts. A long hex digest or a UUID is concealed along with real keys,
 which costs a detail that returns on restoration. Public IP addresses are not

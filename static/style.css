@@ -65,3 +65,6 @@ select:focus-visible{outline:3px solid var(--focus);outline-offset:4px}
 /* Turning while the local model takes another pass. */
 .icon-button.busy .icon{animation:spin .9s linear infinite}
 @keyframes spin{to{transform:rotate(360deg)}}
+/* A glossary file the server could not read. Rare, and worth noticing. */
+.glossary-notice{margin:0 0 10px;padding:9px 11px;border-radius:9px;font-size:13px;
+  background:rgba(224,138,61,.12);border:1px solid rgba(224,138,61,.4);color:var(--text)}

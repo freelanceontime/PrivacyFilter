@@ -70,40 +70,120 @@ chats = {}
 executor = ThreadPoolExecutor(max_workers=2)
 
 
+# The last problem with the glossary file, if any. Surfaced in Settings as well
+# as printed, because this server normally runs under pythonw, which has no
+# console: a warning printed there is a warning nobody can see.
+glossary_notice = None
+
+
+def note_glossary_problem(message):
+    global glossary_notice
+    glossary_notice = message
+    print(message, flush=True)
+
+
+def parse_glossary():
+    """The stored entries exactly as they are, and whether the file was readable.
+
+    Deliberately filters nothing. Every write is rebuilt from this, so an entry
+    that this version cannot read — one from an older or newer layout, or with a
+    kind it does not know — survives instead of being dropped. `intact` is False
+    when the file exists but could not be read or parsed; nothing may then be
+    written over it."""
+    try:
+        raw = GLOSSARY.read_text(encoding='utf-8')
+    except FileNotFoundError:
+        return [], True
+    except OSError as error:
+        note_glossary_problem(f'Could not read {GLOSSARY.name}: {error}')
+        return [], False
+    if not raw.strip():
+        return [], True
+    try:
+        data = json.loads(raw)
+    except ValueError as error:
+        note_glossary_problem(f'{GLOSSARY.name} is not readable JSON: {error}')
+        return [], False
+    entries = data.get('terms') if isinstance(data, dict) else None
+    if not isinstance(entries, list):
+        note_glossary_problem(f'{GLOSSARY.name} holds no list of terms.')
+        return [], False
+    return entries, True
+
+
+def usable_term(entry):
+    """One stored entry in the shape this version understands, or None."""
+    if not isinstance(entry, dict):
+        return None
+    text_value = entry.get('text')
+    kind = entry.get('kind')
+    if not isinstance(text_value, str) or not text_value.strip() or len(text_value) > 200:
+        return None
+    if kind not in detector.KINDS:
+        return None
+    return {'text': text_value.strip(), 'kind': kind}
+
+
 def load_glossary():
     """Persistent 'remembered terms': values the user has flagged before, hidden
     automatically in every future message. Stored loopback-only beside the app
     and gitignored — it holds real client names. Returns a clean, deduplicated
-    list of {'text', 'kind'}; a missing or malformed file is simply empty."""
-    try:
-        data = json.loads(GLOSSARY.read_text(encoding='utf-8'))
-    except FileNotFoundError:
-        return []
-    except (OSError, ValueError) as error:
-        print(f'Ignoring {GLOSSARY.name}: {error}', flush=True)
-        return []
+    list of {'text', 'kind'}; a missing or malformed file is simply empty.
+
+    This reading is for use, not for rewriting: see parse_glossary."""
     terms, seen = [], set()
-    for item in (data.get('terms') if isinstance(data, dict) else None) or []:
-        if not isinstance(item, dict):
+    for entry in parse_glossary()[0]:
+        term = usable_term(entry)
+        if term is None:
             continue
-        text_value = item.get('text')
-        kind = item.get('kind')
-        if not isinstance(text_value, str) or not text_value.strip() or len(text_value) > 200:
-            continue
-        if kind not in detector.KINDS:
-            continue
-        text_value = text_value.strip()
-        key = text_value.casefold()
+        key = term['text'].casefold()
         if key in seen:
             continue
         seen.add(key)
-        terms.append({'text': text_value, 'kind': kind})
+        terms.append(term)
     return terms
 
 
-def save_glossary(terms):
-    GLOSSARY.write_text(json.dumps({'terms': terms}, ensure_ascii=False, indent=2) + '\n',
-                        encoding='utf-8')
+def save_glossary(entries):
+    """Write to a spare file and move it into place in one step.
+
+    Writing in place truncates the file first, so a process that stops in
+    between — killed, or the machine losing power — leaves an empty or
+    half-written glossary and every remembered term is gone. This way the file
+    on disk is always either the previous glossary or the new one."""
+    spare = GLOSSARY.with_name(GLOSSARY.name + '.writing')
+    spare.write_text(json.dumps({'terms': entries}, ensure_ascii=False, indent=2) + '\n',
+                     encoding='utf-8')
+    os.replace(spare, GLOSSARY)
+
+
+def set_unreadable_glossary_aside():
+    """Keep a glossary that cannot be parsed rather than writing over it.
+
+    The terms in it are the user's own and are often still readable by hand, so
+    a file that confuses this code is moved, never overwritten."""
+    kept = GLOSSARY.with_name(f'{GLOSSARY.stem}.unreadable-{int(time.time())}{GLOSSARY.suffix}')
+    try:
+        os.replace(GLOSSARY, kept)
+    except OSError as error:
+        note_glossary_problem(f'Could not set {GLOSSARY.name} aside: {error}')
+        return False
+    note_glossary_problem(f'{GLOSSARY.name} could not be read, so it was kept as {kept.name} '
+                          f'and a new one started. Terms remembered before then are in that '
+                          f'file, and need marking again to take effect.')
+    return True
+
+
+def editable_entries():
+    """The stored entries ready to be changed and written back, or None if the
+    file is unreadable and could not be set aside — in which case the caller
+    must not write, because writing would destroy what is still in there."""
+    entries, intact = parse_glossary()
+    if intact:
+        return entries
+    if GLOSSARY.exists() and not set_unreadable_glossary_aside():
+        return None
+    return []
 
 
 def remember_term(text_value, kind):
@@ -122,25 +202,39 @@ def remember_term(text_value, kind):
     # glossary is only ever used to hide these values before a message leaves.
     text_value = text_value.strip()
     with glossary_lock:
-        terms = load_glossary()
-        if any(term['text'].casefold() == text_value.casefold() for term in terms):
+        entries = editable_entries()
+        if entries is None:
             return
-        terms.append({'text': text_value, 'kind': kind})
+        for entry in entries:
+            term = usable_term(entry)
+            if term and term['text'].casefold() == text_value.casefold():
+                return
+        entries.append({'text': text_value, 'kind': kind})
         try:
-            save_glossary(terms)
+            save_glossary(entries)
         except OSError as error:
-            print(f'Could not write {GLOSSARY.name}: {error}', flush=True)
+            note_glossary_problem(f'Could not write {GLOSSARY.name}: {error}')
 
 
 def forget_terms(texts):
     drop = {text.strip().casefold() for text in texts if isinstance(text, str) and text.strip()}
     with glossary_lock:
-        terms = [term for term in load_glossary() if term['text'].casefold() not in drop]
+        entries = editable_entries()
+        if entries is None:
+            return load_glossary()
+        # Drop only what was asked for. An entry this version cannot read stays:
+        # the user did not ask to forget it, and it is still theirs.
+        kept = []
+        for entry in entries:
+            term = usable_term(entry)
+            if term and term['text'].casefold() in drop:
+                continue
+            kept.append(entry)
         try:
-            save_glossary(terms)
+            save_glossary(kept)
         except OSError as error:
-            print(f'Could not write {GLOSSARY.name}: {error}', flush=True)
-        return terms
+            note_glossary_problem(f'Could not write {GLOSSARY.name}: {error}')
+        return load_glossary()
 
 
 def loopback_request():
@@ -659,7 +753,9 @@ def provider_health_post():
 
 @app.get('/api/glossary')
 def glossary_list():
-    return jsonify(terms=load_glossary())
+    # The notice travels with the terms so a glossary problem is visible in
+    # Settings. It names the file and what happened, never a remembered value.
+    return jsonify(terms=load_glossary(), notice=glossary_notice)
 
 
 @app.post('/api/glossary/remove')
