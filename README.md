@@ -151,8 +151,26 @@ the filtered payload to your clipboard when clicked.
 
 ## Boundaries and current limitations
 
+Keys and tokens are caught by rule, not left to the local model. Issuer formats
+(`sk_live_`, `AKIA...`, `ghp_`, Slack, SendGrid, Twilio and others), JWTs, PEM
+private-key blocks, any dense high-entropy run of 20 characters or more, and
+RFC1918 addresses with their port are concealed deterministically, because a
+small local model reads a key as noise and skips it. Run
+`python tests/secret_rules_test.py` to check that layer on its own.
+
+A password is different: it varies from one person to the next and has no shape
+to match, so an ordinary-looking one (`Summer2026`) cannot be found by rule. What
+the rules catch is a password named by the label beside it ("the password X", "a
+database password of X", "client secret of X") with a value dense enough not to
+be the next word of the sentence. Anything else is left to the local model and to
+**Review before sending**, which is the backstop for exactly this case; a value
+marked there is remembered on this computer, so a password that recurs across
+reports is caught by name on later messages.
+
 Detection is best-effort; neither the local model nor regex guarantees catching
-all private facts. A known-value check blocks residual detected values, and local
+all private facts. A long hex digest or a UUID is concealed along with real keys,
+which costs a detail that returns on restoration. Public IP addresses are not
+treated as internal, and a username is not a credential shape. A known-value check blocks residual detected values, and local
 filter failures stop sending. No unfiltered fallback is used. Unknown or damaged
 reply references stop restoration rather than guessing.
 
