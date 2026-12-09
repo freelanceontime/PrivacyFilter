@@ -14,6 +14,11 @@ glossary.json
 glossary.json.writing
 glossary.unreadable-*.json
 
+# Saved conversations, when that setting is on. These hold the original
+# unredacted messages and the real values the filter hid. Local only; never
+# commit them. The spare a save writes through holds the same.
+chats/
+
 # Per-machine record of which chat services last worked. Local observation only.
 provider_health.json
 

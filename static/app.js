@@ -889,6 +889,7 @@ function showSettings(data) {
   $('ai-url').value = data.local_ai || '';
   setModelOptions(detectedModels, data.local_model || '');
   $('ai-remote').checked = Boolean(data.allow_remote_ai);
+  $('save-chats').checked = Boolean(data.save_chats);
   $('instructions').value = data.instructions || '';
   $('detector-prompt').value = data.detector_prompt || '';
   if (data.default_detector_prompt) defaultDetector = data.default_detector_prompt;
@@ -1052,7 +1053,7 @@ $('close-settings').onclick = () => $('settings').close();
 $('save-settings').onclick = async () => {
   settingsStatus('Saving…');
   try {
-    showSettings(await api('settings', settingsBody()));
+    showSettings(await api('settings', settingsBody({save_chats: $('save-chats').checked})));
     await checkModel();
     $('ai-token').value = '';
     settingsStatus('Saved. New messages use these settings.');
@@ -1106,4 +1107,17 @@ setTimeout(() => {
     ? `Connect the Chrome extension to use your ${providerLabel()} account`
     : 'Chrome companion unavailable at this network address. Open Setup for the LAN copy.';
 }, 1600);
-newChat();
+// Reopen whatever the server still holds for this browser before making
+// anything new. This ran as a bare newChat() on every page load, so a refresh
+// always created a fresh chat and abandoned the ones the server was still
+// holding. If the list cannot be fetched, fall through to a new chat rather
+// than leaving the person with no composer.
+async function openLastSession() {
+  try {
+    const data = await api('chats', null, 'GET');
+    for (const chat of data.chats || []) chats.set(chat.id, chat);
+    current = (data.chats || [])[0]?.id || null;
+  } catch { current = null; }
+  if (current) render(); else await newChat();
+}
+openLastSession();

@@ -20,6 +20,13 @@ from flask import Flask, jsonify, request, session, send_file, send_from_directo
 CONFIG = Path(__file__).resolve().parent / 'config.json'
 GLOSSARY = Path(__file__).resolve().parent / 'glossary.json'
 HEALTH = Path(__file__).resolve().parent / 'provider_health.json'
+CHATS_DIR = Path(__file__).resolve().parent / 'chats'
+
+
+# Whether finished conversations are written to this computer. Off unless the
+# person turns it on. Kept in one place so there is a single answer to "are we
+# saving?" rather than a flag threaded through every call.
+preferences = {'save_chats': False}
 
 
 def load_config():
@@ -43,6 +50,7 @@ def load_config():
             os.environ.setdefault(name, value.strip())
     if data.get('allow_remote_ai') is True:
         os.environ.setdefault('PI_PRIVACY_ALLOW_REMOTE', '1')
+    preferences['save_chats'] = data.get('save_chats') is True
 
 
 load_config()
@@ -292,7 +300,8 @@ def current_settings():
             'default_instructions': privacy_engine.INSTRUCTIONS.strip(),
             'detector_prompt': (os.environ.get('PRIVATE_CHAT_DETECTOR_PROMPT', '').strip()
                                 or detector.DETECTOR_PROMPT),
-            'default_detector_prompt': detector.DETECTOR_PROMPT}
+            'default_detector_prompt': detector.DETECTOR_PROMPT,
+            'save_chats': preferences['save_chats']}
 
 
 def requested(body):
@@ -427,10 +436,14 @@ def read_settings():
 @app.post('/api/settings')
 def write_settings():
     body = request.get_json(silent=True)
+    body = body if isinstance(body, dict) else {}
     try:
-        endpoint, model, allow_remote, token, guidance, prompt = requested(body if isinstance(body, dict) else {})
+        endpoint, model, allow_remote, token, guidance, prompt = requested(body)
     except Blocked as error:
         return jsonify(error=str(error)), 422
+    # Absent means leave it alone, so a page from an older build cannot switch
+    # saving off just by saving the model settings.
+    save_chats = preferences['save_chats'] if body.get('save_chats') is None else bool(body['save_chats'])
     os.environ.update({'PI_PRIVACY_ENDPOINT': endpoint, 'PI_PRIVACY_MODEL': model,
                        'PI_PRIVACY_ALLOW_REMOTE': '1' if allow_remote else '',
                        'PI_PRIVACY_AUTH_TOKEN': token, 'PRIVATE_CHAT_INSTRUCTIONS': guidance,
@@ -438,10 +451,12 @@ def write_settings():
     try:
         CONFIG.write_text(json.dumps({'local_ai': endpoint, 'local_model': model,
                                       'allow_remote_ai': allow_remote, 'ai_auth_token': token,
-                                      'instructions': guidance, 'detector_prompt': prompt},
+                                      'instructions': guidance, 'detector_prompt': prompt,
+                                      'save_chats': save_chats},
                                      indent=2) + '\n', encoding='utf-8')
     except OSError:
         return jsonify(error=f'Settings applied, but {CONFIG.name} could not be written.'), 500
+    preferences['save_chats'] = save_chats
     model_state.update(value=None, checked=0.0)
     return jsonify(current_settings())
 
@@ -481,16 +496,154 @@ def index():
     return send_from_directory(app.static_folder, 'index.html')
 
 
+def belongs(chat):
+    """Whether this request may use this chat.
+
+    A live chat belongs to the browser that made it. A chat restored from disk
+    has owner None -- it belongs to this install -- because the cookie that
+    made it cannot outlive the process: the signing key is minted fresh each
+    launch. Keeping a key file purely to preserve that identity would have been
+    machinery in service of nothing, since an install serves one person on one
+    machine, so a restored chat is simply theirs.
+    """
+    return chat['owner'] is None or chat['owner'] == session['owner']
+
+
 def owned(chat_id):
     chat = chats.get(chat_id)
-    if not chat or chat['owner'] != session['owner']:
+    if not chat or not belongs(chat):
         return None
     chat['touched'] = time.monotonic()
     return chat
 
 
+# One JSON file per saved chat, in chats/. A file per chat rather than one big
+# file so a bad write can only cost the chat it was writing, and so a chat can
+# be read or thrown away by hand. Deliberately not a database: at a hundred
+# local conversations there is nothing to gain from one, and plenty to break.
+SCHEMA = 1
+SAFE_ID = re.compile(r'^[A-Za-z0-9_-]{1,64}$')
+
+
+def as_record(chat):
+    """The parts of a chat worth keeping. Everything about a turn in flight is
+    left out: `pending` belongs to a job this process was running, and state,
+    progress and error describe that job. A restored chat therefore comes back
+    idle, rather than claiming a send is still going."""
+    vault = chat['vault']
+    return {'schema': SCHEMA, 'id': chat['id'], 'owner': chat['owner'],
+            'saved_at': time.time(), 'messages': chat['messages'],
+            'history': chat['history'], 'review': bool(chat['review']),
+            # The vault is kept whole on purpose. Vault.hide() numbers each new
+            # reference with len(values) + 1, so dropping even one mapping would
+            # let a later turn mint a reference that already exists and bind it
+            # to the wrong value.
+            'vault': {'values': vault.values, 'kinds': vault.kinds,
+                      'namespace': vault.namespace, 'sources': vault.sources}}
+
+
+def from_record(data):
+    vault = detector.Vault()
+    stored = data.get('vault') or {}
+    for field, into in (('values', vault.values), ('kinds', vault.kinds), ('sources', vault.sources)):
+        if isinstance(stored.get(field), dict):
+            into.update(stored[field])
+    if isinstance(stored.get('namespace'), str) and stored['namespace']:
+        vault.namespace = stored['namespace']
+    return {'id': data['id'],
+            # Not the owner it was written with: see belongs(). None means this
+            # computer, which is the only thing still true after a restart.
+            'owner': None,
+            # touched is a monotonic clock, which means nothing after a restart.
+            # Restored chats start their idle life now; saved_at is the wall
+            # clock used for ordering.
+            'touched': time.monotonic(), 'saved_at': data.get('saved_at') or 0.0,
+            'vault': vault, 'history': data.get('history') or [],
+            'messages': data.get('messages') or [], 'pending': None,
+            'state': 'idle', 'progress': 'Ready', 'error': None,
+            'generation': 0, 'review': bool(data.get('review')), 'saved': True}
+
+
+def remember(chat):
+    """Write a saved chat, or do nothing. Never raises: failing to keep a copy
+    must not spoil a conversation that otherwise worked."""
+    if not chat.get('saved') or not preferences['save_chats']:
+        return
+    # The same check the load path makes. Ids are minted by
+    # secrets.token_urlsafe, so this cannot fire today; without it a chat id
+    # holding '..' would put the file somewhere else entirely, and a guard on
+    # reading but not on writing is only half a guard.
+    if not SAFE_ID.match(str(chat.get('id') or '')):
+        return
+    try:
+        CHATS_DIR.mkdir(exist_ok=True)
+        path = CHATS_DIR / (chat['id'] + '.json')
+        spare = path.with_name(path.name + '.writing')
+        spare.write_text(json.dumps(as_record(chat), indent=2), encoding='utf-8')
+        os.replace(spare, path)          # atomic, so a crash leaves the old copy
+    except (OSError, TypeError, ValueError) as error:
+        print(f'Could not save chat: {error}', flush=True)
+
+
+def forget(chat_id):
+    """Remove a saved chat from disk. The × in the sidebar is the only thing
+    that deletes history, which is what makes the setting itself harmless."""
+    if not SAFE_ID.match(str(chat_id or '')):
+        return
+    try:
+        (CHATS_DIR / (chat_id + '.json')).unlink(missing_ok=True)
+    except OSError as error:
+        print(f'Could not remove saved chat: {error}', flush=True)
+
+
+def restore_saved_chats():
+    """Load saved chats at start up. A file that cannot be read, or that comes
+    from a newer build, is left alone and skipped: better to lose sight of one
+    conversation than to refuse to start or to guess at a layout we do not
+    know."""
+    try:
+        files = sorted(CHATS_DIR.glob('*.json'))
+    except OSError:
+        return
+    for path in files:
+        if not SAFE_ID.match(path.stem):
+            continue
+        try:
+            data = json.loads(path.read_text(encoding='utf-8'))
+        except (OSError, ValueError) as error:
+            print(f'Ignoring {path.name}: {error}', flush=True)
+            continue
+        # The id must match the filename, so nothing outside chats/ can be
+        # reached and no file can claim another chat's place.
+        if (not isinstance(data, dict) or data.get('schema') != SCHEMA
+                or data.get('id') != path.stem or not isinstance(data.get('owner'), str)):
+            continue
+        try:
+            chats[data['id']] = from_record(data)
+        except (KeyError, TypeError, ValueError) as error:
+            print(f'Ignoring {path.name}: {error}', flush=True)
+
+
+restore_saved_chats()
+
+
 def view(chat):
     return {key: chat[key] for key in ('id', 'state', 'progress', 'messages', 'pending', 'error', 'review')}
+
+
+@app.get('/api/chats')
+def list_chats():
+    """Every chat this browser owns, newest first.
+
+    Without this the page had no way to find the chats the server was already
+    holding. It kept its own list in memory only, so a refresh started empty,
+    made a brand new chat, and the earlier ones -- still alive on the server
+    for eight hours -- were simply never asked for.
+    """
+    with lock:
+        mine = [chat for chat in chats.values() if belongs(chat)]
+    mine.sort(key=lambda chat: chat['touched'], reverse=True)
+    return jsonify(chats=[view(chat) for chat in mine])
 
 
 @app.post('/api/chats')
@@ -498,14 +651,21 @@ def new_chat():
     with lock:
         now = time.monotonic()
         for key in list(chats):
-            if now - chats[key]['touched'] > 8 * 3600:
+            # A saved chat is meant to still be here tomorrow, so the idle
+            # sweep leaves it alone. Only unsaved ones are transient.
+            if not chats[key].get('saved') and now - chats[key]['touched'] > 8 * 3600:
                 del chats[key]
         if len(chats) >= 100:
             return jsonify(error='Close an existing chat first.'), 429
         chat_id = secrets.token_urlsafe(24)
         chat = {'id': chat_id, 'owner': session['owner'], 'touched': now,
                 'vault': detector.Vault(), 'history': [], 'messages': [], 'pending': None,
-                'state': 'idle', 'progress': 'Ready', 'error': None, 'generation': 0, 'review': False}
+                'state': 'idle', 'progress': 'Ready', 'error': None, 'generation': 0, 'review': False,
+                # Decided once, here, and kept for the life of the chat. Turning
+                # the setting off later stops new chats being saved and stops
+                # this one being written again; it never deletes what is already
+                # on disk, because a preference should not destroy anything.
+                'saved': preferences['save_chats']}
         chats[chat_id] = chat
         return jsonify(view(chat))
 
@@ -523,6 +683,7 @@ def delete_chat(chat_id):
         if not owned(chat_id):
             return jsonify(error='Chat not found.'), 404
         del chats[chat_id]
+    forget(chat_id)
     return jsonify(ok=True)
 
 
@@ -842,6 +1003,7 @@ def reply(chat_id):
             {'role': 'assistant', 'text': display}])
         chat['history'] = chat.pop('staged_history') + [{'role': 'assistant', 'content': raw}]
         chat.update(state='idle', progress='Done — private details restored in the reply', pending=None, error=None)
+        remember(chat)
         return jsonify(view(chat))
 
 
