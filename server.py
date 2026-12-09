@@ -531,7 +531,13 @@ def as_record(chat):
     progress and error describe that job. A restored chat therefore comes back
     idle, rather than claiming a send is still going."""
     vault = chat['vault']
-    return {'schema': SCHEMA, 'id': chat['id'], 'owner': chat['owner'],
+    # No owner is written. It is never read back, because a restored chat
+    # belongs to the install rather than to the cookie that made it -- see
+    # belongs(). Storing it meant a restored chat saved itself with owner null
+    # and was then refused by this very loader on the next start: a chat
+    # survived exactly one restart and then silently stopped loading, with its
+    # file left on disk.
+    return {'schema': SCHEMA, 'id': chat['id'],
             'saved_at': time.time(), 'messages': chat['messages'],
             'history': chat['history'], 'review': bool(chat['review']),
             # The vault is kept whole on purpose. Vault.hide() numbers each new
@@ -616,7 +622,7 @@ def restore_saved_chats():
         # The id must match the filename, so nothing outside chats/ can be
         # reached and no file can claim another chat's place.
         if (not isinstance(data, dict) or data.get('schema') != SCHEMA
-                or data.get('id') != path.stem or not isinstance(data.get('owner'), str)):
+                or data.get('id') != path.stem):
             continue
         try:
             chats[data['id']] = from_record(data)

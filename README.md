@@ -15,13 +15,14 @@ No Codex, Claude, OpenAI API key, cookie export, or command-execution feature.
 4. In Chrome open `chrome://extensions`, enable **Developer mode**, choose
    **Load unpacked**, and select this folder's **extension** directory.
 5. Sign in at **https://chatgpt.com/** in that same Chrome profile.
-6. Reload the local webpage. Its status should say **Chrome companion connected**.
+6. Reload the local webpage. Its status should say **Chrome Extension Connected**.
 7. Paste your text and send. Turn on **Side by side** for the testing comparison.
 
 Keep the folder in place after loading the extension. The background server runs
 until Windows signs out/restarts (or its Python process is stopped). Starting the
-launcher again opens the existing service. Reloading the webpage starts a new
-local session view; it does not recover old chats. Chrome is the intended browser.
+launcher again opens the existing service. Reloading the webpage reopens the
+chats the server still holds, rather than starting an empty one. Chrome is the
+intended browser.
 Use `http://127.0.0.1:8787/` for the default loopback setup.
 
 ## Local AI
@@ -143,7 +144,9 @@ it, including one you marked yourself — and it says how many more it found.
 ## What happens to each message
 
 - The local server detects private details using the bridge's regex and local AI.
-- A per-chat, memory-only map replaces findings with stable opaque references.
+- A per-chat map replaces findings with stable opaque references. It is held in
+  memory, and written to disk only for chats saved under **Keep my chats on this
+  computer** (see below).
   The webpage's wire markers use `[[PRIVATE_KIND_id_number]]` so Markdown does
   not consume leading/trailing underscores.
 - The companion reuses one empty ChatGPT tab, submits the filtered conversation
@@ -168,8 +171,35 @@ it, including one you marked yourself — and it says how many more it found.
 
 Conversations are text-only. Replies are displayed as plain text to avoid executing
 model-produced HTML or fetching remote images. No attachment parsing, tools,
-terminal operations, or clipboard reading is included. The copy button writes only
-the filtered payload to your clipboard when clicked.
+terminal operations, or clipboard reading is included. **Copy filtered message**
+writes only the filtered payload. The copy controls on a reply, and on a document
+inside one, write the restored text, which contains the real private values -- that
+is their purpose. **Copy details** writes the extraction diagnostics.
+
+## Keeping chats on this computer
+
+Off by default. **Settings -> Keep my chats on this computer** saves finished
+conversations so a refresh or a restart brings them back, and records the choice
+as `save_chats` in `config.json`.
+
+- A chat takes the setting as it stands when the chat is created, and keeps it for
+  the rest of its life. Turning the setting off stops new chats being saved and
+  stops saved ones being written again; it never deletes anything already on disk.
+- Each saved chat is one unencrypted JSON file, `chats/<id>.json`, beside the app.
+  It holds the original messages, the filtered history sent to the service, and the
+  whole token-to-value map, because restoring a later reply needs it. Treat the
+  directory as being as sensitive as the conversations themselves. It is in
+  `.gitignore`, along with `config.json`, `glossary.json` and
+  `provider_health.json`; do not commit any of them.
+- A chat is written when a turn finishes. A turn still in flight is never saved, so
+  a restored chat comes back idle rather than claiming a send is still running.
+- The sidebar x deletes the chat and its saved file. That is the only thing that
+  removes saved history.
+- A file that cannot be read, or that was written by a newer build, is left alone
+  and skipped at start up rather than stopping the app.
+
+With saving off, nothing about a conversation is written to disk and
+`GET /api/chats` still lets a refresh reopen whatever the running server holds.
 
 ## Boundaries and current limitations
 
@@ -208,17 +238,24 @@ treated as internal, and a username is not a credential shape. A known-value che
 filter failures stop sending. No unfiltered fallback is used. Unknown or damaged
 reply references stop restoration rather than guessing.
 
-This is a local prototype, not a public multi-user hosting service. The server binds
-only to loopback, enforces the page's origin/host, isolates browser sessions, sends
-no-store headers, and keeps text/maps in memory. Deleting a conversation clears
-its server map; otherwise it can remain until process exit or an eight-hour idle
-cleanup on the next new conversation. Python memory deletion is not secure erasure.
+This is a local prototype, not a public multi-user hosting service. The server
+binds to loopback by default, enforces the page's origin/host, sends no-store
+headers, and holds text and maps in memory unless a chat is saved. A live chat is
+owned by the browser session that made it; a chat reloaded from disk belongs to the
+install instead, so any browser on the machine can open it. Deleting a conversation
+with the sidebar's x clears its server map and its saved file. An unsaved chat is
+otherwise discarded at process exit, or by an eight-hour idle cleanup on the next
+new conversation; a saved chat is exempt from both and stays until you delete it.
+Python memory deletion is not secure erasure.
 ChatGPT can retain the redacted conversations according to the account's settings.
 Each turn creates a fresh ChatGPT conversation in the same reusable companion tab
 and resends filtered history.
 The extension stores only redacted jobs temporarily in Chrome session storage and
-removes them on completion/cancel/timeout. Its permissions are storage,
-alarms, and access to chatgpt.com plus a local-page content script; no cookies permission.
+removes them on completion/cancel/timeout. Its permissions are storage, alarms
+and scripting, with host access to the chat services it supports (chatgpt.com,
+chat.openai.com, gemini.google.com, copilot.microsoft.com, copilot.com, claude.ai,
+learnkata.ai) plus a local-page content script. `http://*/*` is requested only as
+an optional permission, for a LAN deployment. No cookies permission.
 
 ChatGPT's page layout can change. If sign-in, a usage limit, changed controls, or a
 slow response prevents automation, the page offers filtered copy/paste and local
@@ -232,15 +269,15 @@ Linux: install `requirements.txt` into a virtual environment, then run `./run.sh
 Both launchers use Waitress bound to loopback.
 
 ```sh
-python3 -m unittest discover -s tests -v
-npm ci
-node node_modules/playwright/cli.js install chromium
-node tests/browser.mjs
+python3 -m unittest discover -s tests -p "*_test.py" -v
 ```
 
-Browser tests need Node 20+ and a running local server on port 8787. They exercise
-Chrome's actual extension machinery and the real LAN model with synthetic data;
-the ChatGPT origin is replaced in a temporary extension copy with a loopback
-DOM fixture, and no test prompts are sent to OpenAI. Screenshots go into `artifacts/`. These tests do **not** establish
-compatibility with the current live signed-in ChatGPT website. That final test
-must run in the user's Chrome profile, preferably on the target Windows machine.
+The `-p` matters: the test files are named `*_test.py`, which the default
+discovery pattern (`test*.py`) does not match, so leaving it off runs nothing and
+still exits successfully.
+
+There is no browser test suite in this checkout. Nothing here establishes
+compatibility with the live, signed-in chat websites, and no fixture could: the
+services change their markup without notice, and a page replica only ever proves
+the replica still works. That check has to be a real message sent from the user's
+own Chrome profile, preferably on the target Windows machine.
