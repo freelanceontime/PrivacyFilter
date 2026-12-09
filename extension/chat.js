@@ -273,8 +273,18 @@
     // wrapper holding the whole reply would otherwise become one block and
     // swallow its own commentary.
     const length = node.textContent.trim().length;
+    // Claude frames a returned document in a <blockquote> and puts no copy
+    // control on it, so the rule below never fenced it. The local page then had
+    // no block to offer and fell back to a single whole-message copy, so
+    // copying the rewritten text took the reply's commentary with it -- "What
+    // changed", the closing advice -- which is not what anyone wants to paste
+    // into a report. A substantial quote that is not the entire reply is the
+    // returned document, so fence it too. The same whole-reply guard applies:
+    // a reply that is nothing but a quote stays prose, because there a
+    // whole-message copy is already exactly the right control.
+    const quoted = tag === 'BLOCKQUOTE' && length > 40 && options.whole - length >= 16;
     const fenced = options.fence && !options.inBlock && !options.root &&
-      (tag === 'PRE' || (node.querySelector(COPY_CONTROL) && length > 40 && options.whole - length >= 16));
+      (tag === 'PRE' || quoted || (node.querySelector(COPY_CONTROL) && length > 40 && options.whole - length >= 16));
     if (fenced) out.parts.push({gap: 2}, {text: tag === 'PRE' ? FENCE + 'code' : FENCE}, {gap: 1});
     // Services lay parts of a reply out with CSS rather than block tags, so the
     // computed display decides what starts a new line. A preformatted

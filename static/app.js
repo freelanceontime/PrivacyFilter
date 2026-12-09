@@ -968,12 +968,12 @@ function renderAdvisory(byProvider) {
   box.replaceChildren();
   if (!notes.length) { box.hidden = true; return; }
   const head = document.createElement('strong');
-  // Only claim the page looks different when the probe actually says so. A
-  // note about an earlier failed message is history, and heading it this way
-  // made a service whose page probes as healthy read as currently broken.
-  head.textContent = info?.changed
-    ? `${label} looks different from when it last worked.`
-    : `About your last ${label} message.`;
+  // Every note the server can now produce says the same thing: this service's
+  // page has changed in a way that may stop it working. The other heading,
+  // "About your last message", existed for a note about an earlier failed
+  // send, which is no longer reported at all -- it was history nobody could
+  // act on, shouted on every page load.
+  head.textContent = `${label} looks different from when it last worked.`;
   const list = document.createElement('ul');
   for (const note of notes) list.append(node('li', '', note));
   const tail = node('p', '', 'Nothing is blocked — send as usual.');

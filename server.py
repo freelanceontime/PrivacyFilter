@@ -720,28 +720,14 @@ def advise(entry):
                          'since this service last worked. Sending may still work.')
         elif seen.get('editor_tier') is None and seen.get('signed_in'):
             notes.append('Its message box could not be recognised at all, so a send would probably fail.')
-    # Ordered by an explicit sequence, not by timestamp: these are stamped to
-    # the second, so a failure recorded in the same second as a success would
-    # otherwise be treated as older and never reported.
-    failure = entry.get('last_failure')
-    success = entry.get('last_success')
-    if failure and (not success or failure.get('seq', 0) > success.get('seq', 0)):
-        # Said as history, because that is what it is: a reason recorded at a
-        # known time by a known build. Stating it in the present tense is what
-        # made one failed message read as "this service is broken", and a
-        # reason recorded by an older build names a fault that may already be
-        # fixed. A record with no version predates the field, so it is by
-        # definition from an earlier build than the one reporting now.
-        was, now = failure.get('version'), (seen or {}).get('version')
-        # A failure recorded by an earlier build of the companion is history,
-        # not a verdict. Whatever it named may already be fixed, and there is
-        # no evidence either way until the next real message, so a warning
-        # about it is one nobody can act on. It is dropped rather than
-        # hedged: this banner stays quiet unless something is wrong now.
-        if not (now and was != now):
-            when = (failure.get('at') or '').replace('T', ' ')[:16]
-            notes.append('The last message sent to it did not come back%s: %s' % (
-                ' (%s UTC)' % when if when else '', failure.get('reason') or 'unknown reason'))
+    # Deliberately nothing here about a message that failed before. The
+    # banner answers one question -- has this service's page changed in a way
+    # that may stop it working, or need a code change? -- and a past failure
+    # cannot answer it: the cause may already be fixed, and there is no
+    # evidence either way until the next real message. Replaying it meant a
+    # single failure shouted on every page load with nothing to act on, long
+    # after the fault was gone. A send that fails now still reports itself at
+    # the time, in the conversation; this banner stays quiet.
     return notes
 
 
