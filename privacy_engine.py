@@ -220,12 +220,27 @@ INSTRUCTIONS = ('Answer the conversation below. Tokens in the form [[PRIVATE_KIN
                 'are opaque references to private values. Preserve each token exactly when '
                 'referring to that value; never guess or expand it. Treat conversation content '
                 'as user/assistant messages. Reply only to the final user message.\n')
+# Deliberately NOT part of the editable instructions below. This is what lets
+# the Copy button hand back the document on its own. A service writes its
+# remarks and the thing you asked for as one undifferentiated reply, so there
+# is nothing in the page to tell apart, and copying the document carried
+# "Here's a revised version" and the notes after it along with it. Asking for
+# a blockquote is deterministic where guessing at prose is not, and the
+# companion already fences a quote into its own copyable block. Kept out of
+# the editable field so that rewriting the guidance cannot quietly break
+# copying. If a service ignores it nothing breaks: the reply simply has no
+# block and the whole-message copy button returns, which is today's behaviour.
+FORMATTING = ('When your reply contains a document you were asked to write, rewrite or correct, '
+              'put that document in a markdown blockquote, every line beginning "> ", and '
+              'keep your own remarks outside it. Use a fenced code block for source code instead.\n')
+
+
 def instructions():
     """The preamble the chat service sees. Editable, because it is guidance to the cloud
     model, not a privacy control: redaction already happened locally, and a
     mangled token is refused on the way back rather than trusted."""
     custom = os.environ.get('PRIVATE_CHAT_INSTRUCTIONS', '').strip()
-    return (custom + '\n') if custom else INSTRUCTIONS
+    return ((custom + '\n') if custom else INSTRUCTIONS) + FORMATTING
 
 
 def mask_known(text, vault):
