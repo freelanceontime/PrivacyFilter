@@ -408,42 +408,154 @@
     return false;
   }
 
-  async function insertFilteredText(editor, text) {
+  // Put the caret in the composer and select whatever it already holds, so an
+  // editing command has an editable selection to apply to. Chrome refuses every
+  // editing command when there is no such selection, and refuses it by
+  // returning false without touching the page — which is indistinguishable from
+  // a broken editor unless the composer is read back afterwards.
+  function selectEditorContents(editor) {
     editor.focus();
-    if (editor instanceof HTMLTextAreaElement) {
-      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(editor, text);
-      editor.dispatchEvent(new Event('input', {bubbles:true}));
-      return;
-    }
-    const expected = comparable(text);
-    // A synthetic paste is the gentlest insertion, but a content script runs in
-    // an isolated world and a rich editor (ProseMirror, Quill) reads an empty
-    // clipboard from a cross-world DataTransfer, so it can insert nothing. Try
-    // it briefly, then drive the editor with execCommand, which routes through
-    // the browser's own input pipeline and every editor tested honours.
+    const selection = window.getSelection();
+    if (!selection) return false;
+    const range = document.createRange();
+    range.selectNodeContents(editor);
+    selection.removeAllRanges();
+    selection.addRange(range);
+    return selection.rangeCount > 0;
+  }
+
+  // Whether this document can run editing commands at all. Chrome refuses them
+  // in a document that does not have focus, and the worker makes the chat tab
+  // active in its window without that window necessarily being the focused one,
+  // so a perfectly healthy page can refuse every insertion. That refusal is
+  // recoverable — the worker can bring the window forward — and it says nothing
+  // about the service's markup.
+  const canEdit = () => document.hasFocus();
+
+  // A synthetic paste is the gentlest insertion. A content script runs in an
+  // isolated world, though, and a rich editor reading an empty clipboard from a
+  // cross-world DataTransfer will accept this event and insert nothing, so
+  // being "handled" proves nothing on its own.
+  async function insertByPaste(editor, text, expected) {
     const transfer = new DataTransfer();
     transfer.setData('text/plain', text);
     const handled = !editor.dispatchEvent(new ClipboardEvent('paste', {bubbles:true, cancelable:true, clipboardData:transfer}));
-    if (handled && await settled(editor, expected, 12)) { log('inserted via paste'); return; }
-    log('paste did not populate the editor; using execCommand');
-    // The paste was ignored, arrived incomplete, or was applied twice. Replace
-    // whatever the composer holds with one deterministic insertion.
-    for (let attempt = 0; attempt < 3; attempt++) {
-      if (String(editorText(editor) ?? '').trim()) clearEditor(editor);
-      editor.focus();
-      const selection = window.getSelection();
+    return handled && settled(editor, expected, 12);
+  }
+
+  // execCommand routes through the browser's own input pipeline, which every
+  // editor tested honours. Its return value is advisory only: it is false
+  // whenever the document is unfocused or the selection moved, and it can be
+  // true for an insertion a rich editor then rewrites.
+  async function insertByCommand(editor, text, expected) {
+    if (String(editorText(editor) ?? '').trim()) clearEditor(editor);
+    if (!selectEditorContents(editor)) return false;
+    const accepted = document.execCommand('insertText', false, text);
+    if (!accepted) log('execCommand reported failure; reading the composer back anyway');
+    editor.dispatchEvent(new InputEvent('input', {bubbles:true, inputType:'insertText', data:text}));
+    return settled(editor, expected, 25);
+  }
+
+  // Last resort, and the only route that needs neither focus nor a working
+  // editing command: write the paragraphs the editor would have built and let
+  // its own DOM observer read them back into its state. ProseMirror and Quill
+  // both reconcile external mutations. An editor that instead reverts them
+  // leaves the composer wrong, which the read-back catches.
+  async function insertByDom(editor, text, expected) {
+    editor.focus();
+    editor.replaceChildren(...String(text).split('\n').map(line => {
+      const block = document.createElement('p');
+      block.appendChild(line ? document.createTextNode(line) : document.createElement('br'));
+      return block;
+    }));
+    const selection = window.getSelection();
+    if (selection) {
       const range = document.createRange();
-      range.selectNodeContents(editor);
+      range.selectNodeContents(editor.lastElementChild || editor);
+      range.collapse(false);
       selection.removeAllRanges();
       selection.addRange(range);
-      if (!document.execCommand('insertText', false, text)) {
-        throw new Error(provider.label + '’s editor changed. Use the manual copy option.');
-      }
-      editor.dispatchEvent(new InputEvent('input', {bubbles:true, inputType:'insertText', data:text}));
-      if (await settled(editor, expected, 25)) { log('inserted via execCommand on attempt', attempt); return; }
-      log('execCommand attempt', attempt, 'did not settle; editor now:', comparable(editorText(editor)).slice(0, 40));
     }
+    editor.dispatchEvent(new InputEvent('input', {bubbles:true, inputType:'insertText', data:text}));
+    return settled(editor, expected, 25);
   }
+
+  // Whether the composer holds something this companion put there: a filtered
+  // payload carries private references, or is this job's own text verbatim,
+  // left by an attempt that inserted it and then failed before submitting.
+  // Anything else is the person's own writing and is never touched.
+  function ownPayload(editor, text) {
+    const draft = String(editorText(editor) ?? '').trim();
+    if (!draft || holdsConversation()) return false;
+    return draft.includes('[[PRIVATE_') || comparable(draft) === comparable(text);
+  }
+
+  // Clear our own leftover payload. A service that saves the composer restores
+  // it into every freshly loaded page, so a payload left behind once would have
+  // the tab refused as "holding a draft" on every later send, with nothing in
+  // the flow ever clearing it. Returns whether the composer ended up empty.
+  async function clearOwnPayload(editor, text) {
+    if (!ownPayload(editor, text)) return false;
+    log('clearing a payload this companion left in the composer');
+    if (editor instanceof HTMLTextAreaElement) {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(editor, '');
+      editor.dispatchEvent(new Event('input', {bubbles:true}));
+    } else {
+      clearEditor(editor);
+    }
+    await delay(300);
+    return !String(editorText(editor) ?? '').trim();
+  }
+
+  // Fills the composer and reports whether the composer ended up holding the
+  // text. It never throws, and it never abandons the message because one
+  // technique said no: a service moving its markup and a service refusing an
+  // insertion are different failures, and only the composer's own contents tell
+  // them apart. Every route is tried, the composer is read back after each, and
+  // the caller is left to decide what an honest "no" means.
+  async function insertFilteredText(editor, text) {
+    editor.focus();
+    const expected = comparable(text);
+    const holds = () => comparable(editorText(editor)) === expected;
+    if (editor instanceof HTMLTextAreaElement) {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(editor, text);
+      editor.dispatchEvent(new Event('input', {bubbles:true}));
+      return holds();
+    }
+    if (await insertByPaste(editor, text, expected)) { log('inserted via paste'); return true; }
+    log('paste did not populate the composer; trying the editing command');
+    if (await insertByCommand(editor, text, expected)) { log('inserted via execCommand'); return true; }
+    log('execCommand left', comparable(editorText(editor)).length, 'chars in the composer; writing the DOM instead');
+    // Tried before anything that takes over the user's screen, because it needs
+    // neither document focus nor a working editing command.
+    if (await insertByDom(editor, text, expected)) { log('inserted by writing the composer DOM'); return true; }
+    // Only now, and only when the document genuinely cannot run an editing
+    // command, is it worth taking the window: Chrome refuses execCommand
+    // without document focus, and that is the one cause of a composer that
+    // will not accept text which this page can still do something about.
+    if (!canEdit()) {
+      log('document is not focused; asking the worker to bring this window forward');
+      await publish({type:'wake'});
+      await delay(1200);
+      for (let attempt = 0; attempt < 2; attempt++) {
+        if (await insertByCommand(editor, text, expected)) {
+          log('inserted via execCommand once focused, attempt', attempt);
+          return true;
+        }
+      }
+    }
+    // Nothing worked. Leave the composer empty rather than stranding a partial
+    // message in it, which would read as a draft and block the next attempt.
+    log('no insertion route populated the composer; clearing it');
+    try { if (String(editorText(editor) ?? '').trim()) clearEditor(editor); } catch {}
+    return holds();
+  }
+
+  // A failure that is about THIS companion's own preconditions, not about the
+  // chat service: the tab was not in a usable state. It must never be recorded
+  // as the service's health, or the app warns that ChatGPT looks broken when
+  // nothing about ChatGPT was involved.
+  const localFault = message => Object.assign(new Error(message), {local: true});
 
   async function run(job) {
     running = job;
@@ -467,14 +579,23 @@
     // fresh composer from a tab holding a conversation. Any assistant turn
     // already on the page means this is not a fresh composer, and submitting
     // here would risk reading that conversation's answer back as the reply.
+    // Our own leftover payload is not the person's draft and must not lock the
+    // tab out for good; a real conversation, or writing of theirs, still stops.
+    await clearOwnPayload(editor, job.text);
     if (holdsConversation() || String(editorText(editor) ?? '').trim()) {
-      throw new Error('The ' + provider.label + ' tab contains a conversation or draft. Start a new message from Privacy Chat.');
+      throw localFault('The ' + provider.label + ' tab contains a conversation or draft. Start a new message from Privacy Chat.');
     }
 
     await publish({type:'progress', id:job.id, message:'Sending your filtered message to ' + provider.label + '…'});
-    await insertFilteredText(editor, job.text);
-    if (comparable(editorText(editor)) !== comparable(job.text)) {
-      throw new Error('Could not verify the filtered text in ' + provider.label + '’s editor. Nothing was submitted.');
+    // The composer's own contents are the verdict, not any technique's return
+    // code: an insertion that reports failure but lands is a send, and one that
+    // reports success but lands nothing is not. Only a composer that does not
+    // hold the text stops the message, and then the message says so plainly
+    // rather than blaming the service's markup.
+    const inserted = await insertFilteredText(editor, job.text);
+    if (!inserted || comparable(editorText(editor)) !== comparable(job.text)) {
+      throw new Error('Could not put the filtered text into ' + provider.label +
+        '’s message box, so nothing was submitted. Use the manual copy option.');
     }
     await publish({type:'progress', id:job.id, message:'Filtered text verified; submitting to ' + provider.label + '…'});
 
@@ -687,7 +808,14 @@
       const job = {id:message.id, text:message.text};
       run(job).catch(async error => {
         log('run() failed:', error.message);
-        if (running === job) { running = null; await publish({type:'error', id:job.id, message:error.message, debug:snapshot('failed')}); }
+        if (running === job) {
+          running = null;
+          // Leave the composer as we found it. A payload left in it would have
+          // this tab refused on every send that follows.
+          try { await clearOwnPayload(editorElement(), job.text); } catch {}
+          await publish({type:'error', id:job.id, message:error.message,
+                         local:error?.local === true, debug:snapshot('failed')});
+        }
       });
       respond({ok:true});
     } else if (message.type === 'cancel' && running?.id === message.id) {

@@ -619,7 +619,16 @@ window.addEventListener('message', async event => {
   } else if (data.type === 'error') {
     chat.manual = true; chat.manualReason = data.message + ' Use the filtered message below to continue manually.';
     if (chat.id === current) render();
-    reportHealth(providerId, 'failed', {reason: data.message}).then(showAdvisory);
+    // Only a failure that actually implicates the service is recorded against
+    // it. A local precondition (the tab held a draft, the job was refused
+    // before anything was sent) says nothing about the service, and recording
+    // it made the app warn that the service looked broken when it was fine.
+    // The probe goes with the failure so the reason is stamped with the
+    // companion version that produced it, and a later build can discount it.
+    if (!data.local) {
+      reportHealth(providerId, 'failed',
+        {reason: data.message, capabilities: providerStatus[providerId]?.capabilities}).then(showAdvisory);
+    }
   }
 });
 $('composer').onsubmit = event => { event.preventDefault(); send(); };
@@ -954,11 +963,17 @@ function observeProviders() {
 function renderAdvisory(byProvider) {
   const box = $('advisory');
   const label = providerLabel();
-  const notes = byProvider?.[providerId]?.advisories || [];
+  const info = byProvider?.[providerId];
+  const notes = info?.advisories || [];
   box.replaceChildren();
   if (!notes.length) { box.hidden = true; return; }
   const head = document.createElement('strong');
-  head.textContent = `${label} looks different from when it last worked.`;
+  // Only claim the page looks different when the probe actually says so. A
+  // note about an earlier failed message is history, and heading it this way
+  // made a service whose page probes as healthy read as currently broken.
+  head.textContent = info?.changed
+    ? `${label} looks different from when it last worked.`
+    : `About your last ${label} message.`;
   const list = document.createElement('ul');
   for (const note of notes) list.append(node('li', '', note));
   const tail = node('p', '', 'Nothing is blocked — send as usual.');

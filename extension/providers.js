@@ -86,13 +86,55 @@
       // ChatGPT renders an accessibility heading above each turn and repeats
       // the prompt under "You said"; the answer is the block after this one.
       saidHeading: /^ChatGPT said:?$/i,
+      // Rebuilt December 2026. ChatGPT dropped every data-testid from the
+      // composer and the transcript and moved to per-build hashed class names
+      // (`HWLnAHP_`, `X0I4qxsU`, `BQZwFn7g`), none of which may be pinned.
+      // What it kept is its accessibility markup, so that is what these aim
+      // at: the composer's aria-label, a submit button labelled "Send", and an
+      // sr-only heading per message carrying `data-conversation-role`. The
+      // retired hints are kept after the current ones, so an older build or a
+      // staged rollback still resolves at the provider tier instead of
+      // silently dropping to the generic one.
       selectors: {
-        editor: ['#prompt-textarea', '.ProseMirror[contenteditable="true"]', '[contenteditable="true"][data-lexical-editor="true"]'],
-        send: ['#composer-submit-button', '[data-testid="send-button"]', 'button[aria-label="Send prompt"]'],
-        stop: ['[data-testid="stop-button"]'],
-        assistantTurn: ['[data-testid*="assistant" i]'],
-        completed: ['[data-testid$="turn-action-button"]'],
-        turnContainer: ['[data-testid^="conversation-turn-"]']
+        editor: ['div.ProseMirror[contenteditable="true"][aria-label*="Ask" i]',
+                 '.ProseMirror[contenteditable="true"]', '#prompt-textarea',
+                 '[contenteditable="true"][data-lexical-editor="true"]'],
+        // Rendered only once the composer holds text, so finding none on an
+        // idle page is normal and is never evidence that anything broke.
+        send: ['button[type="submit"][aria-label="Send" i]', '#composer-submit-button',
+               '[data-testid="send-button"]', 'button[aria-label="Send prompt"]'],
+        stop: ['button[aria-label^="Stop" i]', '[data-testid="stop-button"]'],
+        // `data-message-author-role` is gone. Two things mark a prompt now: the
+        // sr-only "You said:" heading, which carries the role, and the
+        // right-aligned bubble holding the text. The bubble is the one that
+        // matters — the heading is only a SIBLING of the message, so without it
+        // the prompt has no user-marked ancestor and the answer scan would read
+        // it back as the reply.
+        userTurn: ['[data-conversation-role="user"]', '[class~="group/user-message"]'],
+        assistantTurn: ['[data-response-body]', '[data-conversation-role="assistant"]',
+                        '[data-testid*="assistant" i]'],
+        // `.markdown` and `.prose` are both gone; the rendered answer is the
+        // block ChatGPT marks as the copyable contents of the response. Scoped
+        // to the response body because the prompt bubble carries the same
+        // marker, and matching that would return the prompt as the answer.
+        answerBody: ['[data-response-body] [data-markdown-copy="contents"]'],
+        // `[data-testid$="turn-action-button"]` is gone; the action bar is
+        // labelled instead. "Copy" is matched exactly — the prompt bubble
+        // carries "Copy message", and matching that would call a prompt a
+        // finished answer.
+        completed: ['button[aria-label="Copy"]', 'button[aria-label="Read aloud"]',
+                    '[data-testid$="turn-action-button"]'],
+        // Deliberately NOT `[data-turn-key]`, which is the new per-exchange
+        // wrapper and holds the prompt AND the answer: canonicalising an
+        // assistant turn to it would hand the outbound prompt back as the
+        // reply. This wrapper is the answer alone. It excludes the action bar,
+        // which sits outside it, so `completed` will not match inside this
+        // container and the watcher uses its quiet-period finish rule instead.
+        // Not `[data-response-body]` either: it is the assistant turn itself, so
+        // listing it here would canonicalise that turn to itself and count the
+        // same answer twice, once per marker above.
+        turnContainer: ['[data-chatgpt-assistant-response]',
+                        '[data-testid^="conversation-turn-"]']
       }
     },
     {

@@ -29,11 +29,18 @@ async function selectChatTab(provider) {
     const tab = await chrome.tabs.get(saved).catch(() => null);
     if (providerOf(tab)?.id === provider.id) {
       const state = await chrome.tabs.sendMessage(tab.id,{type:'inspect'}).catch(() => null);
-      if (!state?.fresh) {
-        await chrome.tabs.update(tab.id,{url:provider.newChat,active:false});
-        return {tab,probe:false};
+      if (state?.fresh) return {tab,probe:true};
+      // A payload this companion left in the composer is not a reason to give
+      // up on the tab, and navigating does NOT shed it: ChatGPT saves the
+      // composer and restores it into the freshly loaded page, so the tab comes
+      // back no fresher and the job then refuses it for holding a draft — for
+      // every send after, since nothing ever clears it. Clear our own first.
+      if (state?.ownDraft) {
+        const cleared = await chrome.tabs.sendMessage(tab.id,{type:'clear-own-draft'}).catch(() => null);
+        if (cleared?.ok) return {tab,probe:true};
       }
-      return {tab,probe:true};
+      await chrome.tabs.update(tab.id,{url:provider.newChat,active:false});
+      return {tab,probe:false};
     }
   }
   const tabs = await tabsFor(provider);
@@ -139,7 +146,8 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
       // Diagnostics are structural only; keep them small and optional.
       const debug = typeof message.debug === 'string' && message.debug.length <= 8000 ? message.debug : undefined;
       if (message.type === 'reply' && typeof message.text === 'string' && message.text.length <= 200000) await finish(message.id,{type:'reply',text:message.text,debug});
-      if (message.type === 'error') await finish(message.id,{type:'error',message:message.message,debug});
+      if (message.type === 'error') await finish(message.id,{type:'error',message:message.message,
+                                                             local:message.local === true,debug});
       if (message.type === 'progress') await sendLocal(job.localTab,{type:'progress',id:message.id,message:message.message});
     }
   })().then(result => respond({ok:true, ...(result || {})}),
@@ -158,11 +166,24 @@ async function nudge(tabId, key) {
     await delay(500);
   }
 }
+// An active tab in an unfocused window still has no document focus, and Chrome
+// refuses every editing command in a document that does not have focus, so the
+// composer cannot be filled there however healthy the page is. chrome.windows
+// needs no permission beyond the ones already declared.
+async function focusWindow(windowId) {
+  if (!Number.isInteger(windowId)) return;
+  await chrome.windows.update(windowId,{focused:true}).catch(() => {});
+}
 async function wake(tabId) {
   // Chrome can skip layout in a hidden tab. Showing it for a moment forces the
   // page to render, then the tab the user was on is restored immediately.
   const tab = await chrome.tabs.get(tabId).catch(() => null);
-  if (!tab || tab.active) return;
+  if (!tab) return;
+  // Before the early return below: a tab that is already active still needs
+  // its window focused, and that is the case the content script asks about
+  // when an insertion is being refused.
+  await focusWindow(tab.windowId);
+  if (tab.active) return;
   const [previous] = await chrome.tabs.query({active:true, windowId:tab.windowId});
   await chrome.tabs.update(tabId,{active:true}).catch(() => {});
   await delay(800);

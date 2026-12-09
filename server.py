@@ -678,7 +678,28 @@ def fingerprint(capabilities):
         return None
     return {'editor_tier': capabilities.get('editorTier'),
             'signed_in': bool(capabilities.get('signedIn')),
-            'unsupported': sorted(capabilities.get('unsupportedSelectors') or [])}
+            'unsupported': sorted(capabilities.get('unsupportedSelectors') or []),
+            # The companion's own version, so a recorded failure can be told
+            # apart from one the build now installed would still produce.
+            # Without it, a fault that has since been fixed keeps being
+            # reported as the current state of the service.
+            'version': capabilities.get('version')}
+
+
+# Whether the probe sees the PAGE as structurally different from the last build
+# proven to work. This is deliberately not about history: a message that failed
+# earlier says nothing about what the page looks like now, and conflating the
+# two is what made a service that probes as healthy read as broken.
+def looks_different(entry):
+    seen = entry.get('last_seen') or {}
+    good = entry.get('known_good') or {}
+    if seen.get('unsupported'):
+        return True
+    if not good:
+        return False
+    if good.get('editor_tier') == 'provider' and seen.get('editor_tier') == 'generic':
+        return True
+    return seen.get('editor_tier') is None and bool(seen.get('signed_in'))
 
 
 def advise(entry):
@@ -701,7 +722,22 @@ def advise(entry):
     failure = entry.get('last_failure')
     success = entry.get('last_success')
     if failure and (not success or failure.get('seq', 0) > success.get('seq', 0)):
-        notes.append('The last message sent to it did not come back: %s' % (failure.get('reason') or 'unknown reason'))
+        # Said as history, because that is what it is: a reason recorded at a
+        # known time by a known build. Stating it in the present tense is what
+        # made one failed message read as "this service is broken", and a
+        # reason recorded by an older build names a fault that may already be
+        # fixed. A record with no version predates the field, so it is by
+        # definition from an earlier build than the one reporting now.
+        was, now = failure.get('version'), (seen or {}).get('version')
+        # A failure recorded by an earlier build of the companion is history,
+        # not a verdict. Whatever it named may already be fixed, and there is
+        # no evidence either way until the next real message, so a warning
+        # about it is one nobody can act on. It is dropped rather than
+        # hedged: this banner stays quiet unless something is wrong now.
+        if not (now and was != now):
+            when = (failure.get('at') or '').replace('T', ' ')[:16]
+            notes.append('The last message sent to it did not come back%s: %s' % (
+                ' (%s UTC)' % when if when else '', failure.get('reason') or 'unknown reason'))
     return notes
 
 
@@ -709,7 +745,8 @@ def advise(entry):
 def provider_health_get():
     with health_lock:
         data = load_health()
-    return jsonify(providers={pid: {**entry, 'advisories': advise(entry)}
+    return jsonify(providers={pid: {**entry, 'advisories': advise(entry),
+                                    'changed': looks_different(entry)}
                               for pid, entry in data.items()})
 
 
@@ -741,14 +778,16 @@ def provider_health_post():
                 entry['known_good'] = {k: v for k, v in seen.items() if k != 'at'}
         else:
             reason = body.get('reason')
+            seen = fingerprint(body.get('capabilities')) or entry.get('last_seen') or {}
             entry['last_failure'] = {'at': stamp, 'seq': entry['seq'],
-                                     'reason': (reason[:200] if isinstance(reason, str) else None)}
+                                     'reason': (reason[:200] if isinstance(reason, str) else None),
+                                     'version': seen.get('version')}
         data[provider] = entry
         try:
             save_health(data)
         except OSError as error:
             print(f'Could not write {HEALTH.name}: {error}', flush=True)
-    return jsonify(ok=True, advisories=advise(entry))
+    return jsonify(ok=True, advisories=advise(entry), changed=looks_different(entry))
 
 
 @app.get('/api/glossary')
