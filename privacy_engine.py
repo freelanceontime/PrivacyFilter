@@ -13,6 +13,171 @@ detector = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = detector
 spec.loader.exec_module(detector)
 Blocked = detector.Blocked
+# The local model is asked for exact substrings and usually obliges, but a small
+# model will sometimes hand back a span it has quietly tidied: a run of spaces
+# collapsed, a curly quote straightened, a non-breaking space turned into an
+# ordinary one. The detector checks a span by literal search, so a tidied span
+# counts as hallucinated — and ONE of those makes the whole extraction invalid,
+# twice, after which the message falls back to rules-only cover. That hides
+# LESS than keeping the model's other spans would, so a span that is only
+# reformatted is repaired here to the exact text of the message it refers to.
+#
+# The repair can only ever substitute a literal substring of the user's own
+# message: the span is located by searching the message itself, and the text
+# found there is what gets used. So it cannot invent a value, and it cannot
+# bind a reference to anything the message does not contain. A span that is
+# genuinely absent is still rejected.
+PUNCTUATION_BASE = {}
+for _variants, _plain in (('‘’´`', "'"), ('“”', '"'),
+                          ('‐‑‒–—', '-'),
+                          ('   ', ' ')):
+    PUNCTUATION_BASE.update({ord(_c): _plain for _c in _variants})
+PUNCTUATION_BASE.update({ord(_c): None for _c in '​‌‍⁠﻿'})
+# Each plain character also matches any variant of itself, so the repair works
+# whichever direction the model normalised in.
+PUNCTUATION_CLASS = {"'": "['‘’´`]", '"': '["“”]',
+                     '-': '[-‐‑‒–—]'}
+
+
+def reformatted_pattern(text):
+    """A pattern matching `text` allowing for whitespace and punctuation the
+    model may have normalised. Never looser than that: every other character
+    must still match exactly."""
+    run = r'\s+'
+    pieces = []
+    for character in text:
+        if character.isspace():
+            # One run per stretch of whitespace, so a line break in the source
+            # matches a single space in the model's copy and vice versa.
+            if not (pieces and pieces[-1] == run):
+                pieces.append(run)
+        else:
+            pieces.append(PUNCTUATION_CLASS.get(character, re.escape(character)))
+    return ''.join(pieces)
+
+
+def locate_reformatted(text, source):
+    """The exact substring of `source` that a reformatted `text` refers to, or
+    None when `text` is not in `source` at all."""
+    if not isinstance(text, str) or not text.strip() or not isinstance(source, str):
+        return None
+    candidate = text.translate(PUNCTUATION_BASE).strip()
+    for attempt in (candidate, candidate.strip(' 	.,;:!?')):
+        if not attempt:
+            continue
+        try:
+            match = re.search(reformatted_pattern(attempt), source, re.IGNORECASE)
+        except re.error:
+            return None
+        if match and match.group(0).strip():
+            return match.group(0)
+    return None
+
+
+# Values the deterministic rules already caught are replaced by synthetic
+# markers before the local model is asked anything, so the model cannot
+# paraphrase a name embedded in a path. The markers look exactly like what the
+# model is hunting for — long opaque identifiers — so a small model regularly
+# hands them straight back as findings. The detector skips a marker it can
+# match exactly, but a model that copies one imperfectly defeats that: observed
+# repeatedly from qwen3.5:9b as `OPAUQUELOCALREFERENCE...`, with OPAQUE
+# misspelled. Such a span is then judged against the real message, is of course
+# absent, and counts as a hallucination — and a message rich in rule hits
+# produces dozens, which fails the extraction twice over and drops the whole
+# message to rules-only cover.
+#
+# So the model's own echoes are removed before anything judges them. This costs
+# no protection at all: a marker stands for a value the rules have ALREADY
+# hidden, so a finding that points at one tells us nothing new.
+MARKER_WORD = re.compile(r'LOCALREFERENCE', re.I)
+MARKER_IN_PROMPT = re.compile(r'OPAQUELOCALREFERENCE([0-9a-f]{6,})X\d+END', re.I)
+
+
+def marker_echo(text, namespaces):
+    """Whether `text` is the model handing back one of our own markers, however
+    badly copied. Two independent nets: the distinctive constant inside every
+    marker, and the random namespace minted for this call, which cannot occur
+    in a real message by chance."""
+    if not isinstance(text, str) or not text:
+        return False
+    if MARKER_WORD.search(text):
+        return True
+    lowered = text.lower()
+    return any(namespace in lowered for namespace in namespaces)
+
+
+def without_marker_echoes(response, messages):
+    if not (isinstance(response, dict) and isinstance(response.get('entities'), list)):
+        return response
+    prompt = ' '.join(message.get('content', '') for message in messages
+                      if isinstance(message, dict))
+    namespaces = {found.lower() for found in MARKER_IN_PROMPT.findall(prompt)}
+    kept = [entity for entity in response['entities']
+            if not marker_echo(entity.get('text') if isinstance(entity, dict) else None,
+                               namespaces)]
+    if len(kept) != len(response['entities']):
+        marker_echoes.append(len(response['entities']) - len(kept))
+        return dict(response, entities=kept)
+    return response
+
+
+# How many of the model's findings were its own markers echoed back, per
+# extraction. A count only; the markers carry no part of the message.
+marker_echoes = []
+_ollama_json = detector.ollama_json
+
+
+def call_local_model(messages, schema, model=None, endpoint=None):
+    return without_marker_echoes(
+        _ollama_json(messages, schema, model=model, endpoint=endpoint), messages)
+
+
+# Why spans were turned away on the most recent extraction, for the message the
+# app shows when detection fails. Shapes only: a status, a kind and a length.
+# Never a value, so a failure can be explained without recording what was in
+# the message.
+rejections = []
+_entity_status = detector.entity_status
+
+
+def judge_entity(entity, source_text):
+    status = _entity_status(entity, source_text)
+    if status == 'hallucinated' and isinstance(entity, dict):
+        exact = locate_reformatted(entity.get('text'), source_text)
+        if exact is not None:
+            entity['text'] = exact
+            return _entity_status(entity, source_text)
+    if status not in ('valid', 'oversized'):
+        text = entity.get('text') if isinstance(entity, dict) else None
+        rejections.append({'status': status,
+                           'kind': (entity.get('kind') if isinstance(entity, dict) else None),
+                           'length': len(text) if isinstance(text, str) else None})
+    return status
+
+
+detector.entity_status = judge_entity
+
+
+def rejection_note():
+    """One plain sentence about why the local model's extraction was refused,
+    carrying no part of the message."""
+    if not rejections:
+        return ''
+    missing = sum(1 for item in rejections if item['status'] == 'hallucinated')
+    malformed = sum(1 for item in rejections if item['status'] == 'malformed')
+    parts = []
+    if missing:
+        kinds = sorted({item['kind'] for item in rejections
+                        if item['status'] == 'hallucinated' and item['kind']})
+        parts.append('%d span%s the model reported could not be found in your message%s'
+                     % (missing, '' if missing == 1 else 's',
+                        (' (%s)' % ', '.join(kinds)) if kinds else ''))
+    if malformed:
+        parts.append('%d was not a usable entity' % malformed
+                     if malformed == 1 else '%d were not usable entities' % malformed)
+    return (' ' + '; '.join(parts) + '.') if parts else ''
+
+
 NATIVE_REF = re.compile(r'__PRIVATE_[A-Z]+_[a-f0-9]+_\d+__')
 WIRE_REF = re.compile(r'\[\[PRIVATE_[A-Z]+_[a-f0-9]+_\d+\]\]')
 REF = re.compile(NATIVE_REF.pattern + '|' + WIRE_REF.pattern)
@@ -85,6 +250,8 @@ def mask_known(text, vault):
 
 
 def prepare(original, vault, history, progress, local_call=None, glossary=()):
+    del rejections[:]
+    del marker_echoes[:]
     if not isinstance(original, str) or not original.strip() or len(original) > 12000:
         raise Blocked('Enter between 1 and 12,000 characters.')
     if '__PRIVATE_' in original or '[[PRIVATE_' in original:
@@ -108,7 +275,10 @@ def prepare(original, vault, history, progress, local_call=None, glossary=()):
             known.append({'text': text_value, 'kind': kind})
             known_texts.add(text_value.casefold())
             boundary_terms.append(text_value)
-    kwargs = {'local_call': local_call} if local_call else {}
+    # `redact_text` captured the plain model call as a default argument when it
+    # was defined, so replacing the module's attribute would never reach it.
+    # Hand it the wrapper instead; a caller's own stub still wins.
+    kwargs = {'local_call': local_call or call_local_model}
     redacted = detector.redact_text(original, candidate, known=known,
                                     word_boundary_terms=boundary_terms,
                                     on_progress=progress, **kwargs)

@@ -548,7 +548,11 @@ def redact_job(chat_id, generation, original, vault, history, review=False, use_
                                  'sources': token_sources(candidate)},
                         staged_history=cloud_history)
     except Exception as error:
-        reason = str(error) if isinstance(error, Blocked) else 'Local filtering failed.'
+        # Say what was actually refused. The note carries a count and a kind,
+        # never any part of the message, so an opaque block becomes something
+        # the reviewer can act on.
+        reason = ((str(error) + privacy_engine.rejection_note())
+                  if isinstance(error, Blocked) else 'Local filtering failed.')
         # Detection failing is not a reason to lose the message. Fall back to
         # the deterministic rules, which still hide emails, URLs, paths,
         # labelled secrets and anything already known, then hand it to review

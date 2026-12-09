@@ -564,9 +564,28 @@
     const editorDeadline = Date.now() + 20000;
     let editor;
     let asked = false;
+    // A service may server-render a stand-in composer and swap it for the real
+    // one when the page hydrates. Claude does exactly this: a bare
+    // textarea[data-testid="static-composer-input"], outside any form, which is
+    // the only visible composer until tiptap takes over. It matches a GENERIC
+    // tier ('textarea[data-testid*="composer" i]'), so the adapter would latch
+    // onto it, insert the text, read it back intact — and leave the real
+    // composer empty, so its send control stayed disabled and nothing was ever
+    // sent. Background tabs make this far more likely, since hydration is
+    // deprioritised in them.
+    //
+    // So while a service that declares its own editor selectors has not yet
+    // matched one, prefer to wait: a generic match is accepted only after the
+    // grace window, which keeps a genuinely renamed composer working instead of
+    // refusing to send.
+    const ownEditor = (provider.selectors?.editor || []).length > 0;
+    const genericGrace = Date.now() + 8000;
     while (Date.now() < editorDeadline && running === job) {
       editor = editorElement();
-      if (visible(editor)) break;
+      if (visible(editor)) {
+        const standIn = ownEditor && matched.editor === 'generic' && Date.now() < genericGrace;
+        if (!standIn) break;
+      }
       if (!asked && Date.now() > editorDeadline - 16000) { asked = true; await publish({type:'wake', id:job.id}); }
       await delay(500);
     }
@@ -647,12 +666,33 @@
       submitted = await waitForSubmission(editor, before, job, 20);
     }
     if (!submitted) {
-      const scope = editor.closest('form') || document;
-      const controls = [...scope.querySelectorAll('button')].map(item => ({
-        id:item.id || null, label:item.getAttribute('aria-label'), testid:item.dataset.testid || null,
-        disabled:item.disabled || item.getAttribute('aria-disabled') === 'true'
-      })).slice(-8);
-      throw new Error(provider.label + ' did not accept the message. Nothing was submitted. Composer controls: ' + JSON.stringify(controls));
+      // Structure only, never page text. This used to list the aria-labels of
+      // the last eight buttons in scope. When the editor has no form ancestor
+      // the scope falls back to the whole document, and on claude.ai the last
+      // buttons on the page are the recent-artifacts list — so real project and
+      // client names were being lifted off the page into an error that is sent
+      // to the server, stored in provider_health.json and shown in the banner.
+      // A tool whose purpose is keeping client names off a page must not
+      // harvest them to explain itself. So the report below is built only from
+      // OUR OWN selectors plus counts and booleans: enough to tell a renamed
+      // control from a disabled one, with nothing of the person's in it.
+      const report = P.selectorList(provider, 'send').map((selector, index) => {
+        let found;
+        try { found = [...document.querySelectorAll(selector)]; }
+        catch (error) { return index + ':unusable-selector'; }
+        if (!found.length) return index + ':absent';
+        const shown = found.filter(visible);
+        const ready = shown.filter(item =>
+          !item.disabled && item.getAttribute('aria-disabled') !== 'true');
+        return index + ':' + found.length + 'found/' + shown.length + 'shown/' + ready.length + 'ready';
+      });
+      throw new Error(provider.label + ' did not accept the message, so nothing was'
+        + ' submitted. Its send control was ' + (sendButton(editor)
+            ? 'found but never became available' : 'not found')
+        + '. Send selectors ' + report.join(' ')
+        + '. Editor tier ' + (matched.editor || 'none')
+        + ', inside a form: ' + !!editor.closest('form')
+        + '. Use the manual copy option.');
     }
 
     await publish({type:'progress', id:job.id, message:provider.label + ' is writing a reply…'});
