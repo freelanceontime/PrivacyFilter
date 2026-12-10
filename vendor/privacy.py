@@ -801,9 +801,28 @@ def redact_text(text, vault, known=(), model=None, local_call=ollama_json,
                     if len(piece) >= 3:
                         candidates.append({'text': piece, 'kind': candidate.get('kind', 'VALUE')})
             statuses = [(e, entity_status(e, text)) for e in candidates]
-            if all(status in ('valid', 'oversized') for _, status in statuses):
+            usable = [(e, s) for e, s in statuses if s in ('valid', 'oversized')]
+            dropped = len(statuses) - len(usable)
+            # A span the model reports that is not in the message cannot be
+            # hidden: there is nothing there to replace. Refusing that span is
+            # mechanical. Refusing the whole answer over it is a choice, and it
+            # costs most where it helps least -- the model is the detector here
+            # and the rules only assist it, so discarding its other findings,
+            # each one confirmed present in this very text, leaves the assist
+            # rules alone and hides LESS than the same answer already had right.
+            # A span that cannot be placed is also no evidence against one that
+            # can: a confirmed span is hidden correctly whatever else the model
+            # got wrong, and what the model MISSED is unchanged either way.
+            #
+            # So the first attempt still retries, because the model often does
+            # copy the span exactly the second time and an exact span hides
+            # more than a dropped one. After that the confirmed spans are kept
+            # and the unplaceable one is dropped on its own. An answer with
+            # nothing placeable at all is still refused: there is nothing there
+            # to keep, so that remains the one case that stops.
+            if not (dropped and not attempt) and (usable or not dropped):
                 accepted = []
-                for entity, status in statuses:
+                for entity, status in usable:
                     if status == 'valid':
                         accepted.append(entity)
                         continue
