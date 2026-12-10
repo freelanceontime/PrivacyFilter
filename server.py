@@ -19,6 +19,15 @@ from flask import Flask, jsonify, request, session, send_file, send_from_directo
 
 CONFIG = Path(__file__).resolve().parent / 'config.json'
 GLOSSARY = Path(__file__).resolve().parent / 'glossary.json'
+# Values the user has judged public: a CVE id, a standard's clause number, a
+# generic page title the local model mistook for a product. Saved the same
+# way remembered private terms are, and the mirror image of them -- but the
+# consequences are not mirrored, so this file is deliberately simpler. A
+# glossary that cannot be read is set aside rather than overwritten, because
+# losing it means a client name stops being hidden. A public list that cannot
+# be read is simply empty, because losing it only means a value the user had
+# released goes back to being hidden, and that is the safe direction.
+PUBLIC = Path(__file__).resolve().parent / 'public.json'
 HEALTH = Path(__file__).resolve().parent / 'provider_health.json'
 CHATS_DIR = Path(__file__).resolve().parent / 'chats'
 
@@ -73,6 +82,7 @@ if LAN_HOST:
     ALLOWED_HOSTS.add(f'{LAN_HOST}:{PORT}')
 lock = threading.RLock()
 glossary_lock = threading.Lock()
+public_lock = threading.Lock()
 health_lock = threading.Lock()
 chats = {}
 executor = ThreadPoolExecutor(max_workers=2)
@@ -245,6 +255,78 @@ def forget_terms(texts):
         return load_glossary()
 
 
+def load_public():
+    """Values the user has released, as a list of {'text', 'kind'}.
+
+    Never raises and never complains: anything unreadable reads as empty, which
+    leaves every value hidden. Reuses usable_term, so an entry has to be in the
+    shape this version understands before it can release anything.
+    """
+    try:
+        data = json.loads(PUBLIC.read_text(encoding='utf-8'))
+    except (FileNotFoundError, OSError, ValueError):
+        return []
+    entries = data.get('terms') if isinstance(data, dict) else None
+    if not isinstance(entries, list):
+        return []
+    terms, seen = [], set()
+    for entry in entries:
+        term = usable_term(entry)
+        if term is None or term['text'].casefold() in seen:
+            continue
+        seen.add(term['text'].casefold())
+        terms.append(term)
+    return terms
+
+
+def save_public(entries):
+    """Write to a spare file and move it into place, as the glossary does, so a
+    stop halfway through cannot leave a half-written list."""
+    spare = PUBLIC.with_name(PUBLIC.name + '.writing')
+    spare.write_text(json.dumps({'terms': entries}, ensure_ascii=False, indent=2) + '\n',
+                     encoding='utf-8')
+    os.replace(spare, PUBLIC)
+
+
+def remember_public(text_value, kind):
+    """Release one value for future messages. Never raises: a list that cannot
+    be written must not fail the reveal the user just asked for.
+
+    A released value is put back in the message and shown as released in
+    Review, where one click conceals it again -- so with Review on the user
+    sees every release before it leaves. With Review off it simply goes, which
+    is the same bargain that setting already makes for everything else.
+    """
+    if not isinstance(text_value, str) or not text_value.strip() or len(text_value) > 200:
+        return
+    if kind not in detector.KINDS:
+        return
+    text_value = text_value.strip()
+    with public_lock:
+        entries = load_public()
+        if any(term['text'].casefold() == text_value.casefold() for term in entries):
+            return
+        entries.append({'text': text_value, 'kind': kind})
+        try:
+            save_public(entries)
+        except OSError as error:
+            print(f'Could not write {PUBLIC.name}: {error}', flush=True)
+
+
+def forget_public(texts):
+    """Stop releasing these values. They go back to being hidden whenever the
+    filter finds them, which is the safe direction, so this never needs to
+    refuse."""
+    drop = {text.strip().casefold() for text in texts if isinstance(text, str) and text.strip()}
+    with public_lock:
+        kept = [term for term in load_public() if term['text'].casefold() not in drop]
+        try:
+            save_public(kept)
+        except OSError as error:
+            print(f'Could not write {PUBLIC.name}: {error}', flush=True)
+        return load_public()
+
+
 def loopback_request():
     return request.host == f'127.0.0.1:{PORT}' and request.remote_addr == '127.0.0.1'
 
@@ -258,7 +340,8 @@ def local_boundary():
             return jsonify(error='This request must come from the local chat page.'), 403
         if not request.is_json:
             return jsonify(error='Expected JSON.'), 415
-    if request.path.startswith(('/api/settings', '/api/glossary')) and not loopback_request():
+    if (request.path.startswith(('/api/settings', '/api/glossary', '/api/public'))
+            and not loopback_request()):
         return jsonify(error=f'Open {ORIGIN} on the server to manage settings and remembered terms.'), 403
     if 'owner' not in session:
         session['owner'] = secrets.token_urlsafe(32)
@@ -548,12 +631,16 @@ def as_record(chat):
     return {'schema': SCHEMA, 'id': chat['id'],
             'saved_at': time.time(), 'messages': chat['messages'],
             'history': chat['history'], 'review': bool(chat['review']),
-            # The vault is kept whole on purpose. Vault.hide() numbers each new
-            # reference with len(values) + 1, so dropping even one mapping would
-            # let a later turn mint a reference that already exists and bind it
-            # to the wrong value.
+            # The vault is kept whole on purpose, and the issue counter with
+            # it. References are numbered from the counter, never from how many
+            # mappings are live, so that revealing a value can drop one without
+            # a later turn minting a reference that already exists in this
+            # chat's history and binding it to the wrong value. Saving the
+            # counter is what keeps that true across a restart, once a dropped
+            # mapping means the live references no longer reach the top number.
             'vault': {'values': vault.values, 'kinds': vault.kinds,
-                      'namespace': vault.namespace, 'sources': vault.sources}}
+                      'namespace': vault.namespace, 'sources': vault.sources,
+                      'issued': vault.issued}}
 
 
 def as_timestamp(value):
@@ -582,6 +669,16 @@ def from_record(data):
             into.update(stored[field])
     if isinstance(stored.get('namespace'), str) and stored['namespace']:
         vault.namespace = stored['namespace']
+    # The high-water mark, set now rather than left to Vault.hide() to work out
+    # later. A save written before the counter existed has none, and reading it
+    # off the references on demand is too late: if a release drops the highest
+    # mapping first, the number it retired is no longer visible to read, and the
+    # next mark reissues it for another value. A marker in the saved history
+    # then restores to the wrong text.
+    present = (re.search(r'_(\d{4,})__$', ref) for ref in vault.values)
+    highest = max((int(found.group(1)) for found in present if found), default=0)
+    stored_issued = stored.get('issued')
+    vault.issued = max(highest, stored_issued if isinstance(stored_issued, int) else 0)
     return {'id': data['id'],
             # Not the owner it was written with: see belongs(). None means this
             # computer, which is the only thing still true after a restart.
@@ -732,9 +829,46 @@ def redact_job(chat_id, generation, original, vault, history, review=False, use_
             if chat and chat['generation'] == generation:
                 chat['progress'] = message
     glossary = load_glossary() if use_glossary else []
+    started = time.monotonic()
     try:
         candidate, cloud_history, redacted, outbound = prepare(original, vault, history, progress,
                                                                glossary=glossary)
+        # Put back what the user has already judged public. This runs AFTER the
+        # filter has hidden everything, and releases each value through the same
+        # guarded path a click uses, rather than suppressing the local model's
+        # findings before they are hidden. That ordering matters: suppressing a
+        # finding also loses whatever the detector derives from it -- releasing
+        # an organisation name that way was measured to put its acronym in clear
+        # too -- and it would weaken the final absence check. Here every guard
+        # still applies, so a saved term can never release a rule-found value, a
+        # secret, a key, or a span with something private still inside it. A
+        # guard that refuses simply leaves the value hidden.
+        released = []
+        for term in (load_public() if use_glossary else []):
+            for ref, value in list(candidate.values.items()):
+                # The exact text, and the kind it was saved under. Folding case
+                # here released a different value than the one approved: a term
+                # saved as the PROJECT "Demo-Case-77" matched the rule-hidden
+                # password "demo-case-77" and sent the secret in clear.
+                if value.strip() != term['text'] or candidate.kinds.get(ref) != term['kind']:
+                    continue
+                try:
+                    candidate, cloud_history, redacted, outbound, shown = (
+                        privacy_engine.reveal_value(redacted, history, candidate, ref))
+                    released.append(shown)
+                except Blocked:
+                    pass
+        # How the pass went, for diagnosing a message that comes back with
+        # nothing hidden. Counts and layer names only: never a value, never any
+        # part of the message, so this is safe to leave on and safe to read.
+        layers = {}
+        for layer in token_sources(candidate).values():
+            layers[layer] = layers.get(layer, 0) + 1
+        print(f'[filter] ok in {time.monotonic() - started:.1f}s  chars={len(original)} '
+              f'hidden={len(candidate.values)} by={layers} released={len(released)}', flush=True)
+        if not any(layer == 'model' for layer in token_sources(candidate).values()):
+            print('[filter] NOTE: the local model contributed nothing to this message '
+                  '(it either found nothing or everything it found was already known)', flush=True)
         with lock:
             chat = chats.get(chat_id)
             if not chat or chat['generation'] != generation:
@@ -744,7 +878,10 @@ def redact_job(chat_id, generation, original, vault, history, review=False, use_
                         progress='Review before sending' if review else 'Ready to send',
                         pending={'id': turn_id, 'original': original, 'redacted': redacted,
                                  'outbound': outbound, 'references': len(candidate.values),
-                                 'sources': token_sources(candidate)},
+                                 'sources': token_sources(candidate), 'released': released,
+                                 # Bumped by every change to this turn. Approval
+                                 # must name the revision that was on screen.
+                                 'revision': 0},
                         staged_history=cloud_history)
     except Exception as error:
         # Say what was actually refused. The note carries a count and a kind,
@@ -752,6 +889,10 @@ def redact_job(chat_id, generation, original, vault, history, review=False, use_
         # the reviewer can act on.
         reason = ((str(error) + privacy_engine.rejection_note())
                   if isinstance(error, Blocked) else 'Local filtering failed.')
+        # The one case that really does come back with no model redaction. The
+        # reason carries a count and a kind at most, never message text.
+        print(f'[filter] FELL BACK to rules only after {time.monotonic() - started:.1f}s  '
+              f'chars={len(original)}  {type(error).__name__}: {reason}', flush=True)
         # Detection failing is not a reason to lose the message. Fall back to
         # the deterministic rules, which still hide emails, URLs, paths,
         # labelled secrets and anything already known, then hand it to review
@@ -841,14 +982,128 @@ def mark(chat_id):
         except Blocked as error:
             return jsonify(error=str(error)), 422
         chat['pending'].update(redacted=redacted, outbound=outbound, references=len(candidate.values),
-                               sources=token_sources(candidate))
+                               sources=token_sources(candidate),
+                               revision=(chat['pending'].get('revision') or 0) + 1,
+                               # A value marked private is no longer released.
+                               released=[value for value in (chat['pending'].get('released') or [])
+                                         if value != body.get('text')])
         chat.update(vault=candidate, staged_history=cloud_history,
                     progress='Review before sending')
         # Remember what the user just flagged, so this value is hidden
         # automatically in every future message, in this chat and new ones.
         if loopback_request():
             remember_term(body.get('text'), body.get('kind'))
+            # Private wins. Marking a value by hand is a decision to hide it,
+            # so any standing release of it is withdrawn -- otherwise the next
+            # pass, or a re-check of this very message, would release it again
+            # and quietly undo the mark.
+            forget_public([body.get('text')])
         return jsonify(view(chat))
+
+
+@app.post('/api/chats/<chat_id>/reveal')
+def reveal(chat_id):
+    """Put one value back that the local model hid but is not private.
+
+    The inverse of marking, and the answer to the filter over-redacting: it
+    hides public vulnerability ids, standards' clause numbers and generic page
+    titles quoted in prose, and a reply that reads "the [[PRIVATE_SCOPE_0009]]
+    vulnerability" is useless. What may be released is decided in
+    privacy_engine.reveal_value, not here.
+    """
+    with lock:
+        chat = owned(chat_id)
+        body = request.get_json(silent=True)
+        body = body if isinstance(body, dict) else {}
+        if (not chat or not chat['pending'] or chat['pending']['id'] != body.get('turn')
+                or chat['state'] != 'reviewing'):
+            return jsonify(error='This message is no longer under review.'), 409
+        ref = body.get('ref')
+        # Read the kind off the vault before revealing, because revealing takes
+        # the mapping out: remembering it under the wrong label would hide it
+        # back under the wrong one later.
+        kind = (chat['vault'].kinds.get(privacy_engine.native_ref(ref.strip()), 'VALUE')
+                if isinstance(ref, str) else 'VALUE')
+        try:
+            candidate, cloud_history, redacted, outbound, value = privacy_engine.reveal_value(
+                chat['pending']['redacted'], chat['history'], chat['vault'], ref)
+        except Blocked as error:
+            return jsonify(error=str(error)), 422
+        chat['pending'].update(
+            redacted=redacted, outbound=outbound, references=len(candidate.values),
+            sources=token_sources(candidate),
+            revision=(chat['pending'].get('revision') or 0) + 1,
+            released=sorted(set(chat['pending'].get('released') or []) | {value}))
+        chat.update(vault=candidate, staged_history=cloud_history,
+                    progress='Review before sending')
+        # Remember it, so the same value is released in future messages too --
+        # shown as released every time, never silently: see remember_public.
+        if loopback_request():
+            remember_public(value, kind)
+        return jsonify(view(chat))
+
+
+@app.post('/api/chats/<chat_id>/conceal')
+def conceal(chat_id):
+    """Hide a released value again, and stop releasing it in future messages.
+
+    Private wins: this is always allowed, and it takes the value off the public
+    list as well as hiding it in the message under review.
+    """
+    with lock:
+        chat = owned(chat_id)
+        body = request.get_json(silent=True)
+        body = body if isinstance(body, dict) else {}
+        if (not chat or not chat['pending'] or chat['pending']['id'] != body.get('turn')
+                or chat['state'] != 'reviewing'):
+            return jsonify(error='This message is no longer under review.'), 409
+        text_value = body.get('text')
+        if not isinstance(text_value, str) or not text_value.strip():
+            return jsonify(error='Nothing to conceal.'), 422
+        text_value = text_value.strip()
+        # Only something this turn actually released. Accepting arbitrary text
+        # here made conceal a second way to mark a value private, with none of
+        # mark's own checks, and let it forget a term it had never released.
+        if not any(value == text_value for value in (chat['pending'].get('released') or [])):
+            return jsonify(error='That value was not released in this message.'), 422
+        # The kind it was released under, so hiding it again gives it the label
+        # it had before. Exact text: a term saved under one kind must not
+        # relabel a different value that merely folds to the same letters.
+        kind = next((term['kind'] for term in load_public()
+                     if term['text'] == text_value), 'VALUE')
+        try:
+            candidate, cloud_history, redacted, outbound = mark_value(
+                chat['pending']['redacted'], chat['history'], chat['vault'], text_value, kind)
+        except Blocked as error:
+            return jsonify(error=str(error)), 422
+        # Forget only once it is actually hidden again. Forgetting first left
+        # the value released in the message while the list said otherwise.
+        if loopback_request():
+            forget_public([text_value])
+        chat['pending'].update(
+            redacted=redacted, outbound=outbound, references=len(candidate.values),
+            sources=token_sources(candidate),
+            revision=(chat['pending'].get('revision') or 0) + 1,
+            released=[value for value in (chat['pending'].get('released') or [])
+                      if value != text_value])
+        chat.update(vault=candidate, staged_history=cloud_history,
+                    progress='Review before sending')
+        return jsonify(view(chat))
+
+
+@app.get('/api/public')
+def public_list():
+    return jsonify(terms=load_public())
+
+
+@app.post('/api/public/remove')
+def public_remove():
+    body = request.get_json(silent=True)
+    body = body if isinstance(body, dict) else {}
+    texts = body.get('texts')
+    if not isinstance(texts, list):
+        return jsonify(error='Nothing to remove.'), 422
+    return jsonify(terms=forget_public(texts))
 
 
 # What was true about each chat service the last time a message actually went
@@ -1003,6 +1258,15 @@ def approve(chat_id):
         body = body if isinstance(body, dict) else {}
         if not chat or not chat['pending'] or chat['pending']['id'] != body.get('turn') or chat['state'] != 'reviewing':
             return jsonify(error='This message is no longer under review.'), 409
+        # The turn id alone is not enough. Revealing or marking rewrites the
+        # payload under the same id, so an approval given for the earlier text
+        # would send text the reviewer never saw -- reproduced with two tabs,
+        # and possible in one while a click is still in flight.
+        seen = body.get('revision')
+        current = chat['pending'].get('revision') or 0
+        if not isinstance(seen, int) or seen != current:
+            return jsonify(error='This message changed while you were reviewing it. '
+                                 'Check it again before sending.'), 409
         chat.update(state='prepared', progress='Ready to send')
         return jsonify(view(chat))
 

@@ -272,6 +272,13 @@ const sourceOf = (sources, ref) =>
 function paintSpans(target, spans, sources) {
   target.replaceChildren();
   for (const span of spans) {
+    if (span.released) {
+      const mark = node('span', 'public-token', '[[' + span.text + ']]');
+      mark.dataset.released = span.released;
+      mark.title = 'You marked this public, so it is sent as ordinary text. Click to conceal it.';
+      target.append(mark);
+      continue;
+    }
     if (!span.ref) { target.append(document.createTextNode(span.text)); continue; }
     const kind = kindOfToken(span.ref);
     const source = sourceOf(sources, span.ref);
@@ -283,11 +290,27 @@ function paintSpans(target, spans, sources) {
 }
 
 // The redacted side: every token coloured by its kind, carrying the same ref as
-// the value it replaced so hovering either one highlights the pair.
-function paintRedacted(target, text, sources) {
-  paintSpans(target, splitOnTokens(text).map(part =>
-    part.token === undefined ? {text: part.literal, ref: null} : {text: part.token, ref: part.token}),
-    sources);
+// the value it replaced so hovering either one highlights the pair. Values the
+// reviewer has released are marked here too, so they can be seen and concealed
+// from this pane as well as from Review.
+function paintRedacted(target, text, sources, released) {
+  const parts = [];
+  for (const part of splitOnTokens(text)) {
+    if (part.token !== undefined) { parts.push({text: part.token, ref: part.token}); continue; }
+    let rest = part.literal;
+    for (;;) {
+      const found = (released || [])
+        .map(value => ({value, at: rest.indexOf(value)}))
+        .filter(hit => hit.at >= 0)
+        .sort((a, b) => a.at - b.at)[0];
+      if (!found) break;
+      if (found.at) parts.push({text: rest.slice(0, found.at), ref: null});
+      parts.push({text: found.value, ref: null, released: found.value});
+      rest = rest.slice(found.at + found.value.length);
+    }
+    parts.push({text: rest, ref: null});
+  }
+  paintSpans(target, parts, sources);
 }
 
 function showComparison(data) {
@@ -299,9 +322,10 @@ function showComparison(data) {
   const aligned = redacted ? alignToOriginal(original, redacted) : null;
   if (aligned) paintSpans($('original-text'), aligned, sources);
   else $('original-text').textContent = original;
-  if (redacted) paintRedacted($('redacted-text'), redacted, sources);
+  const released = data.released ?? [];
+  if (redacted) paintRedacted($('redacted-text'), redacted, sources, released);
   else $('redacted-text').textContent = 'Checking locally…';
-  if (data.outbound) paintRedacted($('outbound-text'), data.outbound, sources);
+  if (data.outbound) paintRedacted($('outbound-text'), data.outbound, sources, released);
   else $('outbound-text').textContent = 'No message has been sent.';
   showLegend(redacted, sources);
 }
@@ -376,14 +400,44 @@ function renderReview(chat) {
   }
   // Polling re-renders every second; rebuilding unchanged text would drop the
   // selection the reviewer is about to mark.
-  if (target.dataset.rendered === text) return;
-  target.dataset.rendered = text;
+  const released = chat.pending.released || [];
+  const key = text + '\u0000' + released.join('\u0000');
+  if (target.dataset.rendered === key) return;
+  target.dataset.rendered = key;
   target.replaceChildren();
-  let last = 0;
+  // Two kinds of mark, and the reviewer can click either. A token is a value
+  // still hidden; a released value is one they have already judged public, so
+  // it is shown in brackets here even though it is sent as ordinary text --
+  // the brackets are how this page says "this one is going out as it reads".
+  const marks = [];
   for (const match of text.matchAll(TOKEN)) {
-    if (match.index > last) target.append(document.createTextNode(text.slice(last, match.index)));
-    target.append(node('span', 'token', match[0]));
-    last = match.index + match[0].length;
+    marks.push({at: match.index, text: match[0], ref: match[0]});
+  }
+  for (const value of released) {
+    for (let from = 0; ; ) {
+      const at = text.indexOf(value, from);
+      if (at < 0) break;
+      marks.push({at, text: value, released: value});
+      from = at + value.length;
+    }
+  }
+  marks.sort((a, b) => a.at - b.at);
+  let last = 0;
+  for (const mark of marks) {
+    if (mark.at < last) continue;   // overlapping claims: the first one wins
+    if (mark.at > last) target.append(document.createTextNode(text.slice(last, mark.at)));
+    if (mark.ref) {
+      const span = node('span', 'token', mark.text);
+      span.dataset.ref = mark.ref;
+      span.title = 'Hidden before sending. Click to mark it public and send it as text.';
+      target.append(span);
+    } else {
+      const span = node('span', 'public-token', '[[' + mark.text + ']]');
+      span.dataset.released = mark.released;
+      span.title = 'You marked this public, so it is sent as ordinary text. Click to conceal it.';
+      target.append(span);
+    }
+    last = mark.at + mark.text.length;
   }
   target.append(document.createTextNode(text.slice(last)));
 }
@@ -844,8 +898,51 @@ $('restore-reply').onclick = async () => {
     $('manual-reply').value = ''; error(''); render();
   } catch(e) { error(e.message); }
 };
-// Review mode: the message waits here until it is approved, and marking can
-// only ever hide more of it.
+// Review is two-way. Selecting text hides more of it; clicking a value changes
+// which side it is on. The local model over-redacts -- it hides public
+// vulnerability ids, standards' clause numbers and generic page titles quoted
+// in prose -- and a reply about "the [[PRIVATE_SCOPE_0009]] vulnerability" is
+// no use to anyone. What may be released is decided on the server: this only
+// asks, and a refusal comes back as a message.
+async function toggleValue(event) {
+  const chat = chats.get(current);
+  if (!chat?.pending || chat.state !== 'reviewing') return;
+  // Not the original pane. The spans there are inferred by aligning the
+  // original against the redacted text, and that alignment anchors on the next
+  // literal it can find: with "Start Alpha for Beta for Gamma end" it labels
+  // the first span "Alpha", so a click would release the whole "Alpha for
+  // Beta" mapping -- more text than the reviewer pointed at. Every other pane
+  // carries real references.
+  if (event.target.closest('#original-text')) return;
+  const hidden = event.target.closest('[data-ref]');
+  const shown = event.target.closest('[data-released]');
+  if (!hidden && !shown) return;
+  // The side-by-side panes also render older messages and the whole payload.
+  // Only the turn being reviewed can be changed, so a mark from anywhere else
+  // is left alone rather than aimed at the wrong message.
+  const ref = hidden?.dataset.ref;
+  if (hidden && !(chat.pending.redacted || '').includes(ref)) return;
+  const value = shown?.dataset.released;
+  if (shown && !(chat.pending.released || []).includes(value)) return;
+  try {
+    if (hidden) {
+      Object.assign(chat, await api(`chats/${chat.id}/reveal`, {turn: chat.pending.id, ref}));
+      $('review-selection').textContent = location.hostname !== '127.0.0.1'
+        ? 'Marked public for this message. It is sent as ordinary text — click it to conceal it.'
+        : 'Marked public and remembered. It is sent as ordinary text — click it to conceal it.';
+    } else {
+      Object.assign(chat, await api(`chats/${chat.id}/conceal`, {turn: chat.pending.id, text: value}));
+      $('review-selection').textContent = 'Hidden again, and no longer remembered as public.';
+    }
+    error('');
+    render();
+  } catch (e) { error(e.message); }
+}
+$('review-text').addEventListener('click', toggleValue);
+// Both sides of the comparison carry the same refs, so a value can be clicked
+// wherever the reviewer happens to be reading it.
+$('comparison').addEventListener('click', toggleValue);
+
 document.addEventListener('selectionchange', () => {
   const selection = window.getSelection();
   const inside = selection.rangeCount && $('review-text').contains(selection.getRangeAt(0).commonAncestorContainer);
@@ -889,7 +986,11 @@ $('recheck').onclick = async () => {
 $('approve').onclick = async () => {
   const chat = chats.get(current); if (!chat?.pending) return;
   try {
-    Object.assign(chat, await api(`chats/${chat.id}/approve`, {turn: chat.pending.id}));
+    // The revision pins what was on screen: if a reveal or conceal landed
+     // since this view was painted, the server refuses rather than sending text
+     // that was never reviewed.
+    Object.assign(chat, await api(`chats/${chat.id}/approve`,
+      {turn: chat.pending.id, revision: chat.pending.revision ?? 0}));
     error(''); render(); await dispatch(chat);
   } catch (e) { error(e.message); }
 };
@@ -1082,6 +1183,7 @@ async function showAdvisory() {
 }
 async function loadGlossary() {
   try {
+    loadPublic();
     const data = await api('glossary', null, 'GET');
     renderGlossary(data.terms || []);
     // A glossary the server could not read is reported here. It would otherwise
@@ -1089,6 +1191,58 @@ async function loadGlossary() {
     showGlossaryNotice(data.notice);
   } catch {}
 }
+// Values released as public, the mirror of the remembered terms above. Removing
+// one here only stops it being released in future messages: it cannot recall
+// anything already sent, which is why the note in Settings says so plainly.
+function updatePublicButton() {
+  const any = $('public-list').querySelectorAll('.public-check:checked').length > 0;
+  $('public-remove').disabled = !any;
+}
+function renderPublic(terms) {
+  const box = $('public-list');
+  box.textContent = '';
+  if (!Array.isArray(terms) || !terms.length) {
+    const empty = document.createElement('p');
+    empty.className = 'setup-note';
+    empty.textContent = 'Nothing marked public yet. Click a hidden value in Review to add it.';
+    box.appendChild(empty);
+    $('public-remove').disabled = true;
+    return;
+  }
+  for (const term of terms) {
+    const row = document.createElement('label');
+    row.className = 'glossary-row';
+    const check = document.createElement('input');
+    check.type = 'checkbox'; check.className = 'public-check'; check.value = term.text;
+    check.onchange = updatePublicButton;
+    const text = document.createElement('span');
+    text.className = 'glossary-term'; text.textContent = term.text;   // textContent: never interpret stored values as markup
+    const kind = document.createElement('em');
+    kind.className = 'glossary-kind'; kind.textContent = GLOSSARY_KINDS[term.kind] || term.kind;
+    row.append(check, text, kind);
+    box.appendChild(row);
+  }
+  updatePublicButton();
+}
+async function loadPublic() {
+  try {
+    renderPublic((await api('public', null, 'GET')).terms);
+  } catch (problem) {
+    renderPublic([]);
+  }
+}
+$('public-remove').onclick = async () => {
+  const texts = [...$('public-list').querySelectorAll('.public-check:checked')]
+    .map(box => box.value);
+  if (!texts.length) return;
+  try {
+    renderPublic((await api('public/remove', {texts})).terms);
+    $('settings-status').textContent = texts.length === 1
+      ? 'That value will be hidden again from now on.'
+      : `Those ${texts.length} values will be hidden again from now on.`;
+  } catch (problem) { error(problem.message); }
+};
+
 function showGlossaryNotice(notice) {
   const box = $('glossary-notice');
   box.hidden = !notice;

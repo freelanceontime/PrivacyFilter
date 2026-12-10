@@ -341,6 +341,99 @@ def mark_value(redacted, history, vault, value, kind):
     return candidate, cloud_history, remasked, outbound
 
 
+def reveal_value(redacted, history, vault, ref):
+    """Reveal one value the local model hid that is not private, then rebuild
+    the cloud payload.
+
+    The model over-redacts: a public vulnerability id, a standard's clause
+    number, a generic page title in quotes. Hiding those costs the reply its
+    meaning -- a report that reads "the [[PRIVATE_SCOPE_0009]] vulnerability"
+    tells the reader nothing -- so review can now put one back.
+
+    Any value may be released, whoever found it -- the local model, a rule, a
+    remembered term or an earlier mark. A reviewer reading the value in its own
+    sentence knows better than a heuristic whether it is private, and the rules
+    are deliberately broad: they hide by shape, so a reference code or a
+    standard's number can be caught as though it were a credential. Releasing
+    is explicit, one value at a time, and visible in the payload before the
+    message is approved.
+
+    The mapping is dropped rather than overwritten, which is safe only because
+    Vault.hide() numbers from its issue counter: numbering from the live
+    mappings would let a later turn mint this very reference again and bind it
+    to another value. The rebuilt payload goes through the same absence check
+    as a fresh message, which no longer knows this value -- that is the point
+    of revealing it -- while every other value keeps its full protection.
+    """
+    if not isinstance(ref, str) or not REF.fullmatch(ref.strip()):
+        raise Blocked('That is not a private reference.')
+    ref = native_ref(ref.strip())
+    if ref not in vault.values:
+        raise Blocked('That value is no longer hidden in this message.')
+    # It must be in the text being reviewed, or this releases a value from some
+    # other turn while appearing to change the one on screen.
+    if ref not in redacted and wire_ref(ref) not in redacted:
+        raise Blocked('That value is not in the message being reviewed.')
+    # Concealing goes back through mark_value, which takes at most 200
+    # characters. Releasing something longer would be a release that could not
+    # be undone.
+    if len(vault.values[ref]) > 200:
+        raise Blocked('That value is too long to reveal, because it could not then be '
+                      'concealed again.')
+    value = vault.values[ref]
+    folded = value.casefold()
+    # Any value may be released, whichever layer found it. An earlier version
+    # allowed only what the local model had guessed at, which refused every
+    # remembered term and everything the rules caught -- and the rules are what
+    # catch the hidden-by-shape values a reviewer most often wants back, such as
+    # a reference code read as a credential. The reviewer is looking at the
+    # value, in the message, before it goes anywhere, and is better placed than
+    # a heuristic to say whether it is private. What stays refused below is only
+    # what would release something the reviewer did not point at, or break the
+    # restoration of a turn already sent.
+    #
+    # Nothing is needed here for a value nested inside this one: the rebuild
+    # re-masks what is still in the vault, so releasing the page title
+    # 'Confirm Details - TMRL' yields 'Confirm Details - [[PRIVATE_CLIENT_...]]'
+    # and the acronym stays hidden. Verified, not assumed.
+    #
+    # A reference already quoted in an earlier turn is refused: its mapping is
+    # what restores that turn's markers, so dropping it would leave them bound
+    # to nothing and the next reply would come back wrong.
+    if any(ref in item.get('content', '') or wire_ref(ref) in item.get('content', '')
+           for item in history):
+        raise Blocked('That value was used earlier in this chat, so it cannot be revealed here. '
+                      'The references in those turns would stop resolving.')
+    # If a second reference still holds this very text, releasing one of them
+    # achieves nothing: the rebuild would immediately mask the text again under
+    # the other. Say so rather than appearing to do nothing.
+    if any(other_ref != ref and other.casefold() == folded
+           for other_ref, other in vault.values.items()):
+        raise Blocked('That value is hidden under more than one reference in this message, '
+                      'so revealing this one would change nothing.')
+    candidate = copy.deepcopy(vault)
+    candidate.values.pop(ref)
+    candidate.kinds.pop(ref, None)
+    candidate.sources.pop(ref, None)
+    candidate.occurrences[:] = [spot for spot in candidate.occurrences
+                                if spot.get('ref') != ref]
+    # Put the text back wherever that reference stands, in either form, before
+    # anything is re-masked. mask_known cannot hide it again: it reads the
+    # vault, and this value has just left it.
+    shown = re.sub(re.escape(wire_ref(ref)) + '|' + re.escape(ref), lambda _: value, redacted)
+    remasked = NATIVE_REF.sub(lambda m: wire_ref(m.group()), mask_known(shown, candidate))
+    cloud_history = [{'role': item['role'],
+                      'content': NATIVE_REF.sub(lambda m: wire_ref(m.group()),
+                                                mask_known(item['content'], candidate))}
+                     for item in history]
+    cloud_history.append({'role': 'user', 'content': remasked})
+    outbound = instructions() + json.dumps(cloud_history, ensure_ascii=False, indent=2)
+    candidate.assert_absent(outbound, public_literals=(instructions(),))
+    if len(outbound) > 100000:
+        raise Blocked('This conversation is too long. Start a new chat.')
+    return candidate, cloud_history, remasked, outbound, value
+
+
 def restore(text, vault):
     if not isinstance(text, str) or len(text) > 200000:
         raise Blocked('The chat service returned an unsupported response size.')

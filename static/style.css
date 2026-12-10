@@ -68,3 +68,16 @@ select:focus-visible{outline:3px solid var(--focus);outline-offset:4px}
 /* A glossary file the server could not read. Rare, and worth noticing. */
 .glossary-notice{margin:0 0 10px;padding:9px 11px;border-radius:9px;font-size:13px;
   background:rgba(224,138,61,.12);border:1px solid rgba(224,138,61,.4);color:var(--text)}.reply-table-wrap{overflow-x:auto;margin:16px 0}.reply-table{border-collapse:collapse;min-width:100%;font-size:13px}.reply-table th,.reply-table td{border:1px solid var(--border-panel);padding:9px 12px;text-align:left;vertical-align:top;line-height:1.6}.reply-table th{background:var(--accent-soft);font-weight:600;font-size:11px}.reply-table tbody tr:nth-child(even){background:var(--panel)}@media(max-width:580px){.reply-table{font-size:12px}.reply-table th,.reply-table td{padding:7px 9px}}
+
+/* A value the user has judged public. It is sent as ordinary text, so it is
+   deliberately not painted like a hidden token: no filled background, just the
+   brackets and a dashed rule saying "this one goes out as it reads". Clicking
+   it conceals it again. */
+.public-token {
+  color: var(--link);
+  border-bottom: 1px dashed var(--link);
+  cursor: pointer;
+}
+.public-token:hover { background: var(--hover); }
+.review-text .token { cursor: pointer; }
+.review-note .public-token { cursor: default; }

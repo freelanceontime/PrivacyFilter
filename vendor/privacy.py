@@ -218,6 +218,12 @@ class Vault:
     # glossary term) or 'review' (marked by hand). Presentation only: nothing
     # here decides what is concealed, and a missing entry is not a failure.
     sources: dict = field(default_factory=dict, repr=False)
+    # How many references have ever been issued, which is not the same as how
+    # many are live. Numbering from len(values) meant that dropping a mapping
+    # -- which revealing an over-redacted value does -- let a later turn mint a
+    # reference that already existed in this chat's history and bind it to the
+    # wrong value. Counting issues instead makes retiring one safe.
+    issued: int = 0
 
     def hide(self, value, kind='VALUE', location='', source='rule'):
         if not isinstance(value, str) or kind not in KINDS:
@@ -233,7 +239,15 @@ class Vault:
             if existing == value and self.kinds[ref] == kind:
                 break
         else:
-            ref = f'__PRIVATE_{kind}_{self.namespace}_{len(self.values) + 1:04d}__'
+            # Never reuse a number. The counter is authoritative, but a vault
+            # restored from a save written before it existed has none, so the
+            # highest number actually present is read back off the references
+            # themselves: that is correct even where a mapping has been dropped
+            # and len(values) no longer reaches the top.
+            present = (re.search(r'_(\d{4,})__$', ref) for ref in self.values)
+            highest = max((int(found.group(1)) for found in present if found), default=0)
+            self.issued = max(self.issued, highest) + 1
+            ref = f'__PRIVATE_{kind}_{self.namespace}_{self.issued:04d}__'
             self.values[ref] = value
             self.kinds[ref] = kind
         # First finder keeps the credit: a value already concealed cannot be

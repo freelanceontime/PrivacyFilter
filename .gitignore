@@ -26,3 +26,8 @@ provider_health.json
 node_modules/
 artifacts/
 package-lock.json
+
+# Values the user has released as public. Holds text from their own messages,
+# so it is kept local exactly as the glossary is.
+public.json
+public.json.writing
