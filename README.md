@@ -91,15 +91,16 @@ Run `Start Private Chat.cmd /check` to do the setup and stop, without launching.
 
 ### LAN access for this deployment
 
-The companion always supports `http://127.0.0.1:8787/`. To change the LAN
-address from `192.168.1.123`, open the companion popup, choose **Set LAN IP**,
-and enter the server's private IPv4 address. Approve Chrome's access request.
-On the server, use the same address for `PRIVATE_CHAT_LAN_HOST` and the LAN
-listener. The default launcher listens on loopback:
+The companion always supports `http://127.0.0.1:8787/`. To reach the app from
+another machine, open the companion popup, choose **Set LAN IP**, and enter the
+IP or address of the locally running AI — the private IPv4 address of the PC
+this server and its model are on, which `ipconfig` shows. Approve Chrome's
+access request. On the server, use that same address for `PRIVATE_CHAT_LAN_HOST`
+and the LAN listener. The default launcher listens on loopback:
 
 ```sh
-PRIVATE_CHAT_LAN_HOST=192.168.1.123 .venv/bin/python -m waitress \
-  --listen=127.0.0.1:8787 --listen=192.168.1.123:8787 server:app
+PRIVATE_CHAT_LAN_HOST=<ai-host-ip> .venv/bin/python -m waitress \
+  --listen=127.0.0.1:8787 --listen=<ai-host-ip>:8787 server:app
 ```
 
 On a LAN client, load the checkout's `extension` folder in Chrome, or
