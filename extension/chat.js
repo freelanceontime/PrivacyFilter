@@ -247,6 +247,68 @@
     return (Number.isFinite(value) ? value : (Number.isFinite(start) ? start : 1) + index) + '. ';
   }
 
+  // Everything in one cell on one line. A cell can hold paragraphs, breaks and
+  // lists, none of which can survive inside a table row, so its blocks become
+  // spaces rather than newlines.
+  function cellText(cell, options) {
+    const out = {parts: [], afterMarker: false};
+    for (const child of cell.childNodes) collect(child, out,
+      {pre: false, item: false, fence: false, inBlock: true, root: false, whole: options.whole});
+    let text = '';
+    for (const part of out.parts) {
+      if (part.gap) { if (text && !text.endsWith(' ')) text += ' '; continue; }
+      text += part.text.replace(/\s+/g, ' ');
+    }
+    // A literal pipe would split the cell it sits in.
+    return text.trim().replace(/\|/g, '\\|');
+  }
+
+  // A table cell is display: table-cell, which the block test in collect() reads
+  // as a block of its own: every cell and every separator took a line of its
+  // own, so a ten-row comparison arrived as sixty fragments stacked vertically.
+  // Build the rows here instead, one markdown row per line, with the delimiter
+  // row that makes the first row headings. That survives as plain text, pastes
+  // into a report, and reads as a table wherever markdown is understood.
+  function tableText(node, out, options) {
+    // querySelectorAll reaches a row without passing through its ancestors,
+    // which is where the recursive walk applied the visibility test. A
+    // display:none on a <tbody> leaves the rows inside it with an unchanged
+    // computed style of their own, so without this a hidden section would be
+    // captured as though it were on the page -- the same class of mistake as
+    // reading a screen-reader-only copy of the answer.
+    const shown = element => {
+      for (let step = element; step && step !== node; step = step.parentElement) {
+        if (!rendered(step)) return false;
+      }
+      return true;
+    };
+    const rows = [...node.querySelectorAll('tr')]
+      .filter(row => row.closest('table') === node && shown(row));
+    // Rows carrying nothing are dropped before the first row is picked, so an
+    // empty leading row cannot be what decides whether there are headings.
+    const body = rows
+      .map(row => ({row, cells: [...row.children]
+        .filter(cell => (cell.tagName === 'TD' || cell.tagName === 'TH') && rendered(cell))
+        .map(cell => cellText(cell, options))}))
+      .filter(entry => entry.cells.some(cell => cell));
+    if (!body.length) return;
+    const width = Math.max(...body.map(entry => entry.cells.length));
+    const line = cells => '| ' + [...cells, ...Array(width - cells.length).fill('')].join(' | ') + ' |';
+    const heading = [...body[0].row.children].some(cell => cell.tagName === 'TH');
+    out.parts.push({gap: 2});
+    // A caption is a direct child of the table and often carries the units or
+    // the date range its rows are read against, so it is kept above them.
+    const caption = [...node.children].find(child => child.tagName === 'CAPTION');
+    if (caption && rendered(caption) && caption.textContent.trim()) {
+      out.parts.push({text: caption.textContent.trim().replace(/\s+/g, ' ')}, {gap: 1});
+    }
+    body.forEach((entry, index) => {
+      out.parts.push({text: line(entry.cells)}, {gap: 1});
+      if (index === 0 && heading) out.parts.push({text: line(Array(width).fill('---'))}, {gap: 1});
+    });
+    out.parts.push({gap: 2});
+  }
+
   // innerText needs layout and collapses to textContent on a detached clone, so
   // walk the live nodes and rebuild the block structure explicitly.
   function collect(node, out, options) {
@@ -258,6 +320,7 @@
     // visibility filter, which would otherwise drop every single-line break.
     if (tag === 'BR') { out.parts.push({gap: 1}); return; }
     if (!rendered(node)) return;
+    if (tag === 'TABLE') { tableText(node, out, options); return; }
     // A code block's toolbar — the language label plus the wrap and copy
     // buttons — is a short row that carries a copy control but no code of its
     // own, sitting above the <pre>. Skip it whole so the language label never
@@ -296,7 +359,10 @@
     // List item text is wrapped in its own paragraph. Keeping paragraph spacing
     // there would put a blank line between every number and its step, so blocks
     // inside an item stay tight and the first one joins the marker.
-    let gap = SPACED.has(tag) ? 2 : (BLOCKS.has(tag) || blockish) ? 1 : 0;
+    // A loose cell (no <table> ancestor to group it) still must not break the
+    // row it belongs to, so it stays inline and the separator below joins it.
+    const cellish = tag === 'TD' || tag === 'TH';
+    let gap = SPACED.has(tag) ? 2 : cellish ? 0 : (BLOCKS.has(tag) || blockish) ? 1 : 0;
     if (item && gap) gap = 1;
     if (gap) { if (out.afterMarker) out.afterMarker = false; else out.parts.push({gap}); }
     if (tag === 'LI') { out.parts.push({text: listMarker(node)}); out.afterMarker = true; }

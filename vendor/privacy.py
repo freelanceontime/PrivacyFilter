@@ -135,8 +135,16 @@ def ollama_json(messages, schema, model=None, endpoint=None):
     class NoRedirect(urllib.request.HTTPRedirectHandler):
         def redirect_request(self, *args, **kwargs):
             raise Blocked('Local inference redirect blocked.')
+    # Output tokens, not context, are the binding budget: an answer costs about
+    # 30 tokens per entity, and a 12,000-character message holds up to roughly
+    # 130 distinct values at credential-dump density, so about 4,100 tokens. The
+    # read timeout below cannot deliver much past 7,000 at this model's rate, so
+    # a larger ceiling is unreachable anyway. A ceiling is a stopping condition
+    # and not an allocation, so raising it costs nothing on an ordinary short
+    # answer; set too low it instead spends a whole pass on an answer that is
+    # discarded unread below, which is why this is generous rather than tight.
     body = {'model': model, 'messages': messages, 'format': schema, 'stream': False,
-            'think': False, 'options': {'temperature': 0, 'num_ctx': 8192, 'num_predict': 1800}}
+            'think': False, 'options': {'temperature': 0, 'num_ctx': 8192, 'num_predict': 6144}}
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
     category = 'invalid JSON'
     unreachable = ''
@@ -152,9 +160,19 @@ def ollama_json(messages, schema, model=None, endpoint=None):
                 data = json.load(response)
             if not isinstance(data, dict):
                 raise ValueError('Invalid response envelope')
+            if data.get('done_reason') == 'length':
+                # The budget is already past what the read timeout can deliver, so
+                # this is the model repeating itself or a message carrying more
+                # separate values than one answer can list, not a budget a retry
+                # would satisfy: at temperature 0 the same request returns the
+                # same truncated answer. Name the cause the sender can act on
+                # instead of spending a second pass to fail the same way.
+                raise Blocked('That message holds too many separate private values to filter '
+                              'in one pass. Split it into shorter messages.') from None
             if not data.get('done') or data.get('done_reason') != 'stop':
+                # Some other incomplete answer (a cancelled or reloaded
+                # generation): worth one more attempt, the budget being fixed.
                 category = 'incomplete response'
-                body['options']['num_predict'] = 3600
                 continue
             content = data['message']['content'].strip()
             result = parse_json_object(content)

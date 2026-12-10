@@ -137,13 +137,21 @@ function applySidebar(collapsed) {
 }
 let listSignature = '';
 let messageSignature = '';
+// Newest first, by the server's wall-clock `updated`. A Map iterates in
+// insertion order, which put every new chat at the bottom of the sidebar and
+// never moved a chat back up when it took a new reply.
+function orderedChats() {
+  return [...chats].sort((a, b) => (b[1].updated || 0) - (a[1].updated || 0));
+}
 function updateList() {
-  const signature = JSON.stringify([current, [...chats].map(([id, chat]) =>
+  const ordered = orderedChats();
+  // The order is part of the signature, so a chat moving up redraws the list.
+  const signature = JSON.stringify([current, ordered.map(([id, chat]) =>
     [id, chat.messages.find(m => m.role === 'user')?.text || chat.pending?.original || ''])]);
   if (signature === listSignature) return;
   listSignature = signature;
   $('chat-list').replaceChildren();
-  for (const [id, chat] of chats) {
+  for (const [id, chat] of ordered) {
     const row = node('div', 'chat-item' + (id === current ? ' active' : ''));
     const title = chat.messages.find(m => m.role === 'user')?.text || chat.pending?.original || 'New conversation';
     const button = node('button', 'chat-open');
@@ -155,7 +163,7 @@ function updateList() {
       try {
         if (chat.pending) window.postMessage({source: 'private-chat-page', type: 'cancel', id: chat.pending.id}, location.origin);
         await api('chats/' + id, {}, 'DELETE'); chats.delete(id);
-        if (current === id) current = chats.keys().next().value || null;
+        if (current === id) current = orderedChats()[0]?.[0] || null;
         selectedComparison = null;
         if (!current) await newChat(); else render();
       } catch (e) { error(e.message); }
@@ -436,12 +444,93 @@ function copyButton(value, className) {
   button.onclick = () => copyText(value, button);
   return button;
 }
+// A markdown pipe table, which is how the companion captures a table from the
+// service. Shown as a real table rather than a stack of pipes, built node by
+// node out of text: no markup from a reply is ever parsed as HTML, which is the
+// same rule as the rest of this file.
+const TABLE_LINE = /^\s*\|.*\|\s*$/;
+const TABLE_RULE = /^\s*\|(?:\s*:?-{2,}:?\s*\|)+\s*$/;
+function tableCells(line) {
+  return line.trim().replace(/^\|/, '').replace(/\|\s*$/, '')
+    // Only an unescaped pipe divides cells; the companion escapes any pipe
+    // that was part of the text itself.
+    .split(/(?<!\\)\|/).map(cell => cell.trim().replace(/\\\|/g, '|'));
+}
+// A table this large is a misreading, not a table. Returning null shows the
+// original lines as text instead, which is also the answer for anything else
+// that does not come apart cleanly: a reply never loses content to this.
+const TABLE_CELL_BUDGET = 4000;
+function tableFrom(lines) {
+  // A rule-shaped line is the header delimiter only directly under the first
+  // row. Anywhere else it is a data row -- cells holding "--" for a value that
+  // does not apply are ordinary -- and discarding those dropped real rows.
+  const kept = lines.filter(line => TABLE_RULE.test(line) || tableCells(line).some(cell => cell));
+  const heading = kept.length > 1 && TABLE_RULE.test(kept[1]);
+  const rows = kept.filter((line, index) => !(heading && index === 1)).map(tableCells);
+  const width = rows.length ? rows[0].length : 0;
+  if (!width || rows.length * width > TABLE_CELL_BUDGET) return null;
+  // Rows that are nothing but dashes all the way down are a run of rules, not
+  // a table with content: show the original lines instead of a box holding a
+  // dash. A single "--" among real values is a value and stays.
+  if (rows.every(cells => cells.every(cell => /^:?-{2,}:?$/.test(cell)))) return null;
+  const wrapper = node('div', 'reply-table-wrap');
+  const table = node('table', 'reply-table');
+  const head = document.createElement('thead');
+  const body = document.createElement('tbody');
+  rows.forEach((cells, index) => {
+    const row = document.createElement('tr');
+    // The first row fixes the shape: a short row is padded, and anything past
+    // that width rejoins the final cell rather than adding a column. A private
+    // value restored with a pipe in it would otherwise push every later value
+    // one column along, under the wrong heading.
+    const shaped = cells.length > width
+      ? [...cells.slice(0, width - 1), cells.slice(width - 1).join(' | ')]
+      : [...cells, ...Array(width - cells.length).fill('')];
+    for (const cell of shaped) row.append(node(heading && index === 0 ? 'th' : 'td', '', cell));
+    (heading && index === 0 ? head : body).append(row);
+  });
+  if (head.childElementCount) table.append(head);
+  table.append(body);
+  wrapper.append(table);
+  return wrapper;
+}
+// Prose split into runs of table lines and runs of everything else. A lone
+// pipe line is a sentence that happens to contain one, not a table.
+function textRuns(text) {
+  const runs = [];
+  for (const line of String(text).split('\n')) {
+    const table = TABLE_LINE.test(line);
+    const last = runs[runs.length - 1];
+    if (last && last.table === table) last.lines.push(line);
+    else runs.push({table, lines: [line]});
+  }
+  const merged = [];
+  for (const run of runs) {
+    // Two ordinary lines that happen to open and close with a pipe are prose.
+    // A table has to look like one: a header delimiter, or a row divided into
+    // more than one cell.
+    const table = run.table && run.lines.length >= 2 &&
+      run.lines.some(line => TABLE_RULE.test(line) || tableCells(line).length > 1);
+    const last = merged[merged.length - 1];
+    if (last && !last.table && !table) last.lines.push(...run.lines);
+    else merged.push({table, lines: run.lines});
+  }
+  return merged;
+}
 // No remote HTML, images, scripts, or markdown links: restored content is text.
 function renderMessage(article, message) {
   if (message.role !== 'assistant') { article.append(node('div', 'message-text', message.text)); return; }
   const parts = messageParts(message.text);
   for (const part of parts) {
-    if (!part.block) { article.append(node('div', 'message-text', part.text)); continue; }
+    if (!part.block) {
+      for (const run of textRuns(part.text)) {
+        const table = run.table ? tableFrom(run.lines) : null;
+        if (table) { article.append(table); continue; }
+        const text = run.lines.join('\n').replace(/^\n+|\n+$/g, '');
+        if (text.trim()) article.append(node('div', 'message-text', text));
+      }
+      continue;
+    }
     // A returned document keeps the page's own type; only a code sample is set
     // in monospace, the way the chat services distinguish the two.
     const wrapper = node('div', 'reply-block');
@@ -611,7 +700,12 @@ window.addEventListener('message', async event => {
     try {
       chat.epoch = (chat.epoch || 0) + 1;
       const updated = await api(`chats/${chat.id}/reply`, {turn: data.id, text: data.text});
-      Object.assign(chat, updated, {manual:false}); if (chat.id === current) { render(); $('prompt').focus(); }
+      // A reply that lands in a chat the person is not looking at still moves
+      // it up the sidebar. Only render() calls updateList(), and rendering
+      // another chat would pull the view off the one being read, so the list
+      // is refreshed on its own here.
+      Object.assign(chat, updated, {manual:false});
+      if (chat.id === current) { render(); $('prompt').focus(); } else updateList();
       // A completed round trip is the only thing that earns "known good".
       reportHealth(providerId, 'worked',
         {capabilities: providerStatus[providerId]?.capabilities}).then(showAdvisory);

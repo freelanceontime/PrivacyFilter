@@ -514,6 +514,14 @@ def owned(chat_id):
     if not chat or not belongs(chat):
         return None
     chat['touched'] = time.monotonic()
+    # touched is monotonic, for the idle sweep, and says nothing across a
+    # restart. updated is the wall clock the sidebar is ordered by, and only
+    # something that changes the chat earns a new one: the page polls every
+    # chat that is waiting for a reply, so stamping reads too would let a
+    # background chat climb over one the person had just started, on nothing
+    # but its own status requests.
+    if request.method not in ('GET', 'HEAD', 'OPTIONS'):
+        chat['updated'] = time.time()
     return chat
 
 
@@ -548,6 +556,24 @@ def as_record(chat):
                       'namespace': vault.namespace, 'sources': vault.sources}}
 
 
+def as_timestamp(value):
+    """A wall clock read back from a saved file, or 0.0.
+
+    Ordering by this field put it in a position no stored field had held
+    before: a single chats/*.json with a quoted or malformed saved_at made
+    sorted() compare a string with a float, so /api/chats answered 500 and the
+    sidebar showed no conversations at all. One unreadable field is allowed to
+    cost its own chat its place in the order, nothing more.
+    """
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    # NaN would make the ordering itself inconsistent; infinities would pin the
+    # chat to one end of it for ever.
+    return number if float('-inf') < number < float('inf') else 0.0
+
+
 def from_record(data):
     vault = detector.Vault()
     stored = data.get('vault') or {}
@@ -563,7 +589,8 @@ def from_record(data):
             # touched is a monotonic clock, which means nothing after a restart.
             # Restored chats start their idle life now; saved_at is the wall
             # clock used for ordering.
-            'touched': time.monotonic(), 'saved_at': data.get('saved_at') or 0.0,
+            'touched': time.monotonic(), 'saved_at': as_timestamp(data.get('saved_at')),
+            'updated': as_timestamp(data.get('saved_at')),
             'vault': vault, 'history': data.get('history') or [],
             'messages': data.get('messages') or [], 'pending': None,
             'state': 'idle', 'progress': 'Ready', 'error': None,
@@ -634,7 +661,8 @@ restore_saved_chats()
 
 
 def view(chat):
-    return {key: chat[key] for key in ('id', 'state', 'progress', 'messages', 'pending', 'error', 'review')}
+    return {key: chat.get(key) for key in
+            ('id', 'state', 'progress', 'messages', 'pending', 'error', 'review', 'updated')}
 
 
 @app.get('/api/chats')
@@ -648,7 +676,10 @@ def list_chats():
     """
     with lock:
         mine = [chat for chat in chats.values() if belongs(chat)]
-    mine.sort(key=lambda chat: chat['touched'], reverse=True)
+    # Wall clock, not touched: every chat restored at start up is given the
+    # same monotonic instant in filename order, so sorting on that returned
+    # saved chats in chat-id order rather than newest first.
+    mine.sort(key=lambda chat: as_timestamp(chat.get('updated')), reverse=True)
     return jsonify(chats=[view(chat) for chat in mine])
 
 
@@ -665,6 +696,7 @@ def new_chat():
             return jsonify(error='Close an existing chat first.'), 429
         chat_id = secrets.token_urlsafe(24)
         chat = {'id': chat_id, 'owner': session['owner'], 'touched': now,
+                'updated': time.time(),
                 'vault': detector.Vault(), 'history': [], 'messages': [], 'pending': None,
                 'state': 'idle', 'progress': 'Ready', 'error': None, 'generation': 0, 'review': False,
                 # Decided once, here, and kept for the life of the chat. Turning
