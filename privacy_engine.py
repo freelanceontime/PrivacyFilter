@@ -216,6 +216,31 @@ def token_sources(vault):
     about what was concealed, and it carries no private value."""
     return {wire_ref(ref): vault.sources.get(ref, 'rule') for ref in vault.values}
 
+
+def review_spans(original, redacted, vault, released):
+    """Map the displayed marks to exact character offsets in the original."""
+    values = sorted({value for value in released if value}, key=lambda value: (-len(value), value))
+    public = re.compile('|'.join(map(re.escape, values))) if values else None
+    spans = []
+    cursor = last = 0
+    for match in (*REF.finditer(redacted), None):
+        literal = redacted[last:match.start()] if match else redacted[last:]
+        if not original.startswith(literal, cursor):
+            return None
+        if public:
+            spans.extend({'start': cursor + hit.start(), 'end': cursor + hit.end()}
+                         for hit in public.finditer(literal))
+        cursor += len(literal)
+        if match:
+            ref = native_ref(match.group())
+            value = vault.values.get(ref)
+            if not value or not original.startswith(value, cursor):
+                return None
+            spans.append({'start': cursor, 'end': cursor + len(value), 'ref': wire_ref(ref)})
+            cursor += len(value)
+            last = match.end()
+    return spans if cursor == len(original) else None
+
 INSTRUCTIONS = ('Answer the conversation below. Tokens in the form [[PRIVATE_KIND_id_number]] '
                 'are opaque references to private values. Preserve each token exactly when '
                 'referring to that value; never guess or expand it. Treat conversation content '
@@ -264,7 +289,8 @@ def mask_known(text, vault):
     return ''.join(parts)
 
 
-def prepare(original, vault, history, progress, local_call=None, glossary=()):
+def prepare(original, vault, history, progress, local_call=None, glossary=(),
+            saved_public=(), released=None):
     del rejections[:]
     del marker_echoes[:]
     if not isinstance(original, str) or not original.strip() or len(original) > 12000:
@@ -278,40 +304,44 @@ def prepare(original, vault, history, progress, local_call=None, glossary=()):
     # case-insensitive, and only those actually present in this message. Skip any
     # the vault already covers so the same value is not queued twice.
     known_texts = {entry['text'].casefold() for entry in known}
+    private_texts = {value.casefold() for value in candidate.values.values()}
     boundary_terms = []
     for item in (glossary or ()):
         if not isinstance(item, dict):
             continue
         text_value = (item.get('text') or '').strip()
         kind = item.get('kind')
-        if not text_value or kind not in detector.KINDS or text_value.casefold() in known_texts:
+        if not text_value or kind not in detector.KINDS:
+            continue
+        private_texts.add(text_value.casefold())
+        if text_value.casefold() in known_texts:
             continue
         if re.search(r'(?<!\w)' + re.escape(text_value) + r'(?!\w)', original, re.I):
             known.append({'text': text_value, 'kind': kind})
             known_texts.add(text_value.casefold())
             boundary_terms.append(text_value)
+    # A private term inside a public value still wins if the glossary's
+    # whole-word match would miss it. The detector checks other overlaps at
+    # each occurrence, so a public value can also appear on its own.
+    eligible_public = []
+    for term in saved_public:
+        folded = term['text'].casefold()
+        if not any(value in folded for value in private_texts):
+            eligible_public.append(term)
     # `redact_text` captured the plain model call as a default argument when it
     # was defined, so replacing the module's attribute would never reach it.
     # Hand it the wrapper instead; a caller's own stub still wins.
     kwargs = {'local_call': local_call or call_local_model}
+    public_values = []
+    if eligible_public:
+        kwargs.update(saved_public=eligible_public, on_release=public_values.extend)
     redacted = detector.redact_text(original, candidate, known=known,
                                     word_boundary_terms=boundary_terms,
                                     on_progress=progress, **kwargs)
-    redacted = NATIVE_REF.sub(lambda m: wire_ref(m.group()), mask_known(redacted, candidate))
-    # Keep a separate cloud transcript. Restored assistant output never enters it.
-    cloud_history = [{'role': item['role'], 'content': NATIVE_REF.sub(lambda m: wire_ref(m.group()), mask_known(item['content'], candidate))}
-                     for item in history]
-    cloud_history.append({'role': 'user', 'content': redacted})
-    outbound = instructions() + json.dumps(cloud_history, ensure_ascii=False, indent=2)
-    # The preamble is fixed, app- or user-authored text that carries no message
-    # content, so a value that exists only as one of its words ("token", from
-    # "Tokens in the form ...") is a false positive. Pass it as trusted
-    # vocabulary: a real private value is never a substring of it, so the check
-    # keeps its full strength over everything derived from the message.
-    candidate.assert_absent(outbound, public_literals=(instructions(),))
-    if len(outbound) > 100000:
-        raise Blocked('This conversation is too long. Start a new chat.')
-    return candidate, cloud_history, redacted, outbound
+    result = rebuild_review(redacted, history, candidate)
+    if released is not None:
+        released.extend(public_values)
+    return result
 
 
 def mark_value(redacted, history, vault, value, kind):
@@ -330,18 +360,55 @@ def mark_value(redacted, history, vault, value, kind):
         raise Blocked('That text is not in the message being reviewed.')
     candidate = copy.deepcopy(vault)
     candidate.hide(value, kind, source='review')
+    return rebuild_review(redacted, history, candidate)
+
+
+def rebuild_review(redacted, history, candidate):
+    # Keep a separate cloud transcript. Restored assistant output never enters it.
     remasked = NATIVE_REF.sub(lambda m: wire_ref(m.group()), mask_known(redacted, candidate))
     cloud_history = [{'role': item['role'], 'content': NATIVE_REF.sub(lambda m: wire_ref(m.group()), mask_known(item['content'], candidate))}
                      for item in history]
     cloud_history.append({'role': 'user', 'content': remasked})
     outbound = instructions() + json.dumps(cloud_history, ensure_ascii=False, indent=2)
+    # The fixed preamble is trusted vocabulary, separate from message content.
     candidate.assert_absent(outbound, public_literals=(instructions(),))
     if len(outbound) > 100000:
         raise Blocked('This conversation is too long. Start a new chat.')
     return candidate, cloud_history, remasked, outbound
 
 
-def reveal_value(redacted, history, vault, ref):
+def drop_reference(vault, ref):
+    vault.values.pop(ref)
+    vault.kinds.pop(ref, None)
+    vault.sources.pop(ref, None)
+    vault.occurrences[:] = [spot for spot in vault.occurrences if spot.get('ref') != ref]
+
+
+def resize_private_span(original, spans, index, start, end, history, vault):
+    """Replace the selected occurrence while keeping other references bound."""
+    wire = spans[index]['ref']
+    ref = native_ref(wire)
+    candidate = copy.deepcopy(vault)
+    kind = candidate.kinds[ref]
+    source = candidate.sources.get(ref, 'rule')
+    if not (any(i != index and span.get('ref') == wire for i, span in enumerate(spans))
+            or any(ref in item['content'] or wire in item['content'] for item in history)):
+        drop_reference(candidate, ref)
+    replacement = wire_ref(candidate.hide(original[start:end], kind, source=source))
+    parts = []
+    last = 0
+    for i, span in enumerate(spans):
+        if 'ref' not in span:
+            continue
+        left, right, token = (start, end, replacement) if i == index else (
+            span['start'], span['end'], span['ref'])
+        parts.extend((original[last:left], token))
+        last = right
+    parts.append(original[last:])
+    return rebuild_review(''.join(parts), history, candidate)
+
+
+def reveal_value(redacted, history, vault, ref, expect=None):
     """Reveal one value the local model hid that is not private, then rebuild
     the cloud payload.
 
@@ -381,6 +448,18 @@ def reveal_value(redacted, history, vault, ref):
         raise Blocked('That value is too long to reveal, because it could not then be '
                       'concealed again.')
     value = vault.values[ref]
+    # Which words the reviewer actually clicked, when the caller can say. The
+    # original-text pane infers its highlights by aligning the two texts, and
+    # that alignment anchors on the next literal it can find: in "Start Alpha
+    # for Beta for Gamma end" it labels the first highlight "Alpha" while the
+    # mapping behind it is "Alpha for Beta". Releasing on that click would send
+    # more text than was pointed at, so a highlight that does not match the
+    # value is refused. The reviewer is told where to click instead, because
+    # the references in the redacted pane are exact.
+    if expect is not None and expect.strip() != value.strip():
+        raise Blocked('That highlight does not line up with the value behind it. '
+                      'Click it in the redacted message instead, where the '
+                      'references are exact.')
     folded = value.casefold()
     # Any value may be released, whichever layer found it. An earlier version
     # allowed only what the local model had guessed at, which refused every
@@ -412,26 +491,12 @@ def reveal_value(redacted, history, vault, ref):
         raise Blocked('That value is hidden under more than one reference in this message, '
                       'so revealing this one would change nothing.')
     candidate = copy.deepcopy(vault)
-    candidate.values.pop(ref)
-    candidate.kinds.pop(ref, None)
-    candidate.sources.pop(ref, None)
-    candidate.occurrences[:] = [spot for spot in candidate.occurrences
-                                if spot.get('ref') != ref]
+    drop_reference(candidate, ref)
     # Put the text back wherever that reference stands, in either form, before
     # anything is re-masked. mask_known cannot hide it again: it reads the
     # vault, and this value has just left it.
     shown = re.sub(re.escape(wire_ref(ref)) + '|' + re.escape(ref), lambda _: value, redacted)
-    remasked = NATIVE_REF.sub(lambda m: wire_ref(m.group()), mask_known(shown, candidate))
-    cloud_history = [{'role': item['role'],
-                      'content': NATIVE_REF.sub(lambda m: wire_ref(m.group()),
-                                                mask_known(item['content'], candidate))}
-                     for item in history]
-    cloud_history.append({'role': 'user', 'content': remasked})
-    outbound = instructions() + json.dumps(cloud_history, ensure_ascii=False, indent=2)
-    candidate.assert_absent(outbound, public_literals=(instructions(),))
-    if len(outbound) > 100000:
-        raise Blocked('This conversation is too long. Start a new chat.')
-    return candidate, cloud_history, remasked, outbound, value
+    return (*rebuild_review(shown, history, candidate), value)
 
 
 def restore(text, vault):

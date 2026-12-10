@@ -231,6 +231,31 @@ def main():
     check('an older save numbers above its references',
           minted == '__PRIVATE_CLIENT_abcdef_0003__', minted)
 
+    # The original-text pane, where the readable words are and so where a
+    # reviewer clicks first. Its highlights are inferred by aligning the two
+    # texts, and the alignment anchors on the next literal it can find, so it
+    # can hand a click the wrong words: this is the case Codex reproduced.
+    vault = detector.Vault(namespace='abcdef')
+    outer = vault.hide('Alpha for Beta', 'CLIENT', source='model')
+    inner = vault.hide('Gamma', 'CLIENT', source='model')
+    staged = f'Start {engine.wire_ref(outer)} for {engine.wire_ref(inner)} end'
+    try:
+        engine.reveal_value(staged, [], vault, outer, expect='Alpha')
+        check('a highlight narrower than its value is refused', False, 'it was released')
+    except Blocked as refusal:
+        check('a highlight narrower than its value is refused',
+              'does not line up' in str(refusal), str(refusal)[:40])
+    try:
+        engine.reveal_value(staged, [], vault, inner, expect='Beta for Gamma')
+        check('a highlight wider than its value is refused', False, 'it was released')
+    except Blocked:
+        check('a highlight wider than its value is refused', True)
+    after = engine.reveal_value(staged, [], vault, outer, expect='Alpha for Beta')[0]
+    check('a highlight that matches its value is released',
+          outer not in after.values and inner in after.values)
+    check('a click from a pane with exact references still needs no highlight',
+          engine.reveal_value(staged, [], vault, inner)[4] == 'Gamma')
+
     print()
     if failures:
         print(f'{len(failures)} check(s) failed: ' + ', '.join(failures))

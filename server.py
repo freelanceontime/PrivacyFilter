@@ -288,7 +288,7 @@ def save_public(entries):
     os.replace(spare, PUBLIC)
 
 
-def remember_public(text_value, kind):
+def remember_public(text_value, kind, replacing=None):
     """Release one value for future messages. Never raises: a list that cannot
     be written must not fail the reveal the user just asked for.
 
@@ -304,11 +304,16 @@ def remember_public(text_value, kind):
     text_value = text_value.strip()
     with public_lock:
         entries = load_public()
-        if any(term['text'].casefold() == text_value.casefold() for term in entries):
+        updated = entries.copy()
+        if replacing is not None and replacing.strip().casefold() != text_value.casefold():
+            updated = [term for term in entries
+                       if term['text'].casefold() != replacing.strip().casefold()]
+        if not any(term['text'].casefold() == text_value.casefold() for term in updated):
+            updated.append({'text': text_value, 'kind': kind})
+        if updated == entries:
             return
-        entries.append({'text': text_value, 'kind': kind})
         try:
-            save_public(entries)
+            save_public(updated)
         except OSError as error:
             print(f'Could not write {PUBLIC.name}: {error}', flush=True)
 
@@ -758,8 +763,13 @@ restore_saved_chats()
 
 
 def view(chat):
-    return {key: chat.get(key) for key in
-            ('id', 'state', 'progress', 'messages', 'pending', 'error', 'review', 'updated')}
+    result = {key: chat.get(key) for key in
+              ('id', 'state', 'progress', 'messages', 'pending', 'error', 'review', 'updated')}
+    pending = result['pending']
+    if chat['state'] == 'reviewing' and pending and isinstance(pending.get('original'), str):
+        result['pending'] = dict(pending, spans=privacy_engine.review_spans(
+            pending['original'], pending['redacted'], chat['vault'], pending.get('released') or []))
+    return result
 
 
 @app.get('/api/chats')
@@ -829,44 +839,23 @@ def redact_job(chat_id, generation, original, vault, history, review=False, use_
             if chat and chat['generation'] == generation:
                 chat['progress'] = message
     glossary = load_glossary() if use_glossary else []
+    saved_public = load_public() if use_glossary else []
     started = time.monotonic()
     try:
-        candidate, cloud_history, redacted, outbound = prepare(original, vault, history, progress,
-                                                               glossary=glossary)
-        # Put back what the user has already judged public. This runs AFTER the
-        # filter has hidden everything, and releases each value through the same
-        # guarded path a click uses, rather than suppressing the local model's
-        # findings before they are hidden. That ordering matters: suppressing a
-        # finding also loses whatever the detector derives from it -- releasing
-        # an organisation name that way was measured to put its acronym in clear
-        # too -- and it would weaken the final absence check. Here every guard
-        # still applies, so a saved term can never release a rule-found value, a
-        # secret, a key, or a span with something private still inside it. A
-        # guard that refuses simply leaves the value hidden.
         released = []
-        for term in (load_public() if use_glossary else []):
-            for ref, value in list(candidate.values.items()):
-                # The exact text, and the kind it was saved under. Folding case
-                # here released a different value than the one approved: a term
-                # saved as the PROJECT "Demo-Case-77" matched the rule-hidden
-                # password "demo-case-77" and sent the secret in clear.
-                if value.strip() != term['text'] or candidate.kinds.get(ref) != term['kind']:
-                    continue
-                try:
-                    candidate, cloud_history, redacted, outbound, shown = (
-                        privacy_engine.reveal_value(redacted, history, candidate, ref))
-                    released.append(shown)
-                except Blocked:
-                    pass
+        candidate, cloud_history, redacted, outbound = prepare(original, vault, history, progress,
+                                                               glossary=glossary, saved_public=saved_public,
+                                                               released=released)
+        found = {}
+        for layer in token_sources(candidate).values():
+            found[layer] = found.get(layer, 0) + 1
         # How the pass went, for diagnosing a message that comes back with
         # nothing hidden. Counts and layer names only: never a value, never any
         # part of the message, so this is safe to leave on and safe to read.
-        layers = {}
-        for layer in token_sources(candidate).values():
-            layers[layer] = layers.get(layer, 0) + 1
         print(f'[filter] ok in {time.monotonic() - started:.1f}s  chars={len(original)} '
-              f'hidden={len(candidate.values)} by={layers} released={len(released)}', flush=True)
-        if not any(layer == 'model' for layer in token_sources(candidate).values()):
+              f'found={sum(found.values())} by={found} released={len(released)} '
+              f'hidden={len(candidate.values)}', flush=True)
+        if not found.get('model'):
             print('[filter] NOTE: the local model contributed nothing to this message '
                   '(it either found nothing or everything it found was already known)', flush=True)
         with lock:
@@ -898,8 +887,10 @@ def redact_job(chat_id, generation, original, vault, history, review=False, use_
         # labelled secrets and anything already known, then hand it to review
         # so nothing is sent until a person has checked it.
         try:
+            released = []
             candidate, cloud_history, redacted, outbound = prepare(
                 original, vault, history, progress, glossary=glossary,
+                saved_public=saved_public, released=released,
                 local_call=lambda *_a, **_k: {'entities': []})
         except Exception:
             with lock:
@@ -916,7 +907,7 @@ def redact_job(chat_id, generation, original, vault, history, review=False, use_
                         progress='The local model could not check this — review it before sending',
                         pending={'id': turn_id, 'original': original, 'redacted': redacted,
                                  'outbound': outbound, 'references': len(candidate.values),
-                                 'sources': token_sources(candidate), 'degraded': reason},
+                                 'sources': token_sources(candidate), 'released': released, 'degraded': reason},
                         staged_history=cloud_history)
 
 
@@ -981,12 +972,21 @@ def mark(chat_id):
                 body.get('text'), body.get('kind'))
         except Blocked as error:
             return jsonify(error=str(error)), 422
+        # A value marked private is no longer released, and nor is any
+        # released value it sits inside. Revealing "Thornbury Rail. The" and
+        # then marking "Thornbury Rail" private revises that release; left in
+        # place, the wide value stayed remembered as public, so the next time
+        # the filter produced that exact span it sent the client name
+        # automatically. Withdrawing too much is the safe direction: it only
+        # means a value is hidden again until someone releases it.
+        marked = body.get('text').strip() if isinstance(body.get('text'), str) else ''
+        withdrawn = [value for value in (chat['pending'].get('released') or [])
+                     if marked and marked.casefold() in value.casefold()]
         chat['pending'].update(redacted=redacted, outbound=outbound, references=len(candidate.values),
                                sources=token_sources(candidate),
                                revision=(chat['pending'].get('revision') or 0) + 1,
-                               # A value marked private is no longer released.
                                released=[value for value in (chat['pending'].get('released') or [])
-                                         if value != body.get('text')])
+                                         if value not in withdrawn])
         chat.update(vault=candidate, staged_history=cloud_history,
                     progress='Review before sending')
         # Remember what the user just flagged, so this value is hidden
@@ -996,8 +996,71 @@ def mark(chat_id):
             # Private wins. Marking a value by hand is a decision to hide it,
             # so any standing release of it is withdrawn -- otherwise the next
             # pass, or a re-check of this very message, would release it again
-            # and quietly undo the mark.
-            forget_public([body.get('text')])
+            # and quietly undo the mark. That includes the wide release it was
+            # found inside, for the reason above -- and any wide term saved in an
+            # EARLIER message. Looking only at this message's releases left a
+            # "Thornbury Rail. The" saved last time in place after the name was
+            # marked private here, and the next message that produced that span
+            # sent the client name.
+            remembered = [term['text'] for term in load_public()
+                          if marked and marked.casefold() in term['text'].casefold()]
+            forget_public([body.get('text')] + withdrawn + remembered)
+        return jsonify(view(chat))
+
+
+@app.post('/api/chats/<chat_id>/narrow')
+def narrow(chat_id):
+    """Make only part of a released value the public one.
+
+    The filter's spans can run wide: it hid "CVE-2023-4863. The" as one value,
+    and revealing that releases and remembers the whole span. The reviewer can
+    select the exact text to keep as public for future messages.
+
+    Nothing about the outgoing message changes. Every character of the wide
+    value is already going out as ordinary text, so this only moves which part
+    of it is called public: the display shows the boundary the reviewer chose,
+    and the remembered term is one worth remembering. That is why it is only
+    offered inside a released value. Narrowing what is still HIDDEN would put
+    text in clear, which is a reveal, and goes through reveal's checks instead.
+
+    The boundary is chosen by a person looking at the words. The filter never
+    narrows a span itself: an automatic trim was tried and it leaked a surname
+    ("Dr. May" hid only "Dr"), the last character of a password, and a client
+    acronym.
+    """
+    with lock:
+        chat = owned(chat_id)
+        body = request.get_json(silent=True)
+        body = body if isinstance(body, dict) else {}
+        if (not chat or not chat['pending'] or chat['pending']['id'] != body.get('turn')
+                or chat['state'] != 'reviewing'):
+            return jsonify(error='This message is no longer under review.'), 409
+        text_value = body.get('text')
+        text_value = text_value.strip() if isinstance(text_value, str) else ''
+        released = list(chat['pending'].get('released') or [])
+        # Public has to describe text that is actually going out in clear. A
+        # release records the whole literal it put back, but part of it can be
+        # masked again under its own reference, and narrowing to that part
+        # would remember a value that is still hidden as public -- and release
+        # it automatically next time. The page cannot select hidden text, but
+        # this does not rely on the page.
+        if not text_value or text_value not in chat['pending']['redacted']:
+            return jsonify(error='Only text that is going out as ordinary text can be marked '
+                                 'public.'), 422
+        if text_value in released:
+            return jsonify(view(chat))
+        wide = next((value for value in released if text_value and text_value in value), None)
+        if wide is None:
+            return jsonify(error='Select part of a public value, shown [[like this]], to make '
+                                 'only that part public.'), 422
+        # Keep the saved kind for rule conflicts and for concealing it again.
+        kind = next((term['kind'] for term in load_public() if term['text'] == wide), 'VALUE')
+        chat['pending'].update(
+            released=sorted((set(released) - {wide}) | {text_value}),
+            revision=(chat['pending'].get('revision') or 0) + 1)
+        if loopback_request():
+            forget_public([wide])
+            remember_public(text_value, kind)
         return jsonify(view(chat))
 
 
@@ -1024,9 +1087,13 @@ def reveal(chat_id):
         # back under the wrong one later.
         kind = (chat['vault'].kinds.get(privacy_engine.native_ref(ref.strip()), 'VALUE')
                 if isinstance(ref, str) else 'VALUE')
+        # The text of the highlight that was clicked, when the browser can say
+        # which words were on screen: see reveal_value.
+        expect = body.get('expect')
         try:
             candidate, cloud_history, redacted, outbound, value = privacy_engine.reveal_value(
-                chat['pending']['redacted'], chat['history'], chat['vault'], ref)
+                chat['pending']['redacted'], chat['history'], chat['vault'], ref,
+                expect=expect if isinstance(expect, str) else None)
         except Blocked as error:
             return jsonify(error=str(error)), 422
         chat['pending'].update(
@@ -1060,17 +1127,19 @@ def conceal(chat_id):
         text_value = body.get('text')
         if not isinstance(text_value, str) or not text_value.strip():
             return jsonify(error='Nothing to conceal.'), 422
-        text_value = text_value.strip()
         # Only something this turn actually released. Accepting arbitrary text
         # here made conceal a second way to mark a value private, with none of
         # mark's own checks, and let it forget a term it had never released.
-        if not any(value == text_value for value in (chat['pending'].get('released') or [])):
+        released = chat['pending'].get('released') or []
+        if text_value not in released:
+            text_value = text_value.strip()
+        if text_value not in released:
             return jsonify(error='That value was not released in this message.'), 422
         # The kind it was released under, so hiding it again gives it the label
         # it had before. Exact text: a term saved under one kind must not
         # relabel a different value that merely folds to the same letters.
         kind = next((term['kind'] for term in load_public()
-                     if term['text'] == text_value), 'VALUE')
+                     if term['text'] == text_value.strip()), 'VALUE')
         try:
             candidate, cloud_history, redacted, outbound = mark_value(
                 chat['pending']['redacted'], chat['history'], chat['vault'], text_value, kind)
@@ -1088,6 +1157,56 @@ def conceal(chat_id):
                       if value != text_value])
         chat.update(vault=candidate, staged_history=cloud_history,
                     progress='Review before sending')
+        return jsonify(view(chat))
+
+
+@app.post('/api/chats/<chat_id>/resize')
+def resize_value(chat_id):
+    """Move a displayed mark's left or right boundary by one character."""
+    with lock:
+        chat = owned(chat_id)
+        body = request.get_json(silent=True)
+        body = body if isinstance(body, dict) else {}
+        pending = chat['pending'] if chat else None
+        if not pending or pending['id'] != body.get('turn') or chat['state'] != 'reviewing':
+            return jsonify(error='This message is no longer under review.'), 409
+        revision = pending.get('revision') or 0
+        if type(body.get('revision')) is not int or body['revision'] != revision:
+            return jsonify(error='This message changed while you were reviewing it.'), 409
+        offset, edge, step = body.get('start'), body.get('edge'), body.get('step')
+        if type(offset) is not int or edge not in ('left', 'right') or type(step) is not int or step not in (-1, 1):
+            return jsonify(error='Choose a bracket and move it one character.'), 422
+        original = pending['original']
+        released = pending.get('released') or []
+        spans = privacy_engine.review_spans(original, pending['redacted'], chat['vault'], released) or []
+        index = next((i for i, span in enumerate(spans) if span['start'] == offset), None)
+        if index is None:
+            return jsonify(error='That value is no longer marked in this message.'), 422
+        span = spans[index]
+        start = span['start'] + (step if edge == 'left' else 0)
+        end = span['end'] + (step if edge == 'right' else 0)
+        minimum = spans[index - 1]['end'] if index else 0
+        maximum = spans[index + 1]['start'] if index + 1 < len(spans) else len(original)
+        before, after = original[span['start']:span['end']], original[start:end]
+        if not (minimum <= start < end <= maximum and after.strip()
+                and len(after) <= max(200, len(before))):
+            return jsonify(error='The bracket has reached the limit of this value.'), 422
+        if 'ref' in span:
+            try:
+                candidate, history, redacted, outbound = privacy_engine.resize_private_span(
+                    original, spans, index, start, end, chat['history'], chat['vault'])
+            except Blocked as error:
+                return jsonify(error=str(error)), 422
+            pending.update(redacted=redacted, outbound=outbound, references=len(candidate.values),
+                           sources=token_sources(candidate))
+            chat.update(vault=candidate, staged_history=history)
+        else:
+            pending['released'] = sorted((set(released) - {before}) | {after})
+            if loopback_request():
+                kind = next((term['kind'] for term in load_public()
+                             if term['text'] == before.strip()), 'VALUE')
+                remember_public(after, kind, replacing=before)
+        pending['revision'] = revision + 1
         return jsonify(view(chat))
 
 

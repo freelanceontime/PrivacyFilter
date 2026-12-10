@@ -580,9 +580,50 @@ def reextract_span(span_text, local_call, model, on_progress=None):
     return response['entities']
 
 
+def mask_saved_public(text, saved_public, private_spans, title_spans):
+    """Replace exact public occurrences that do not conflict with a rule or known value."""
+    matches = []
+    for term in saved_public:
+        value, kind = term['text'], term['kind']
+        for match in re.finditer(re.escape(value), text):
+            start, end = match.span()
+            if any(left < end and start < right and
+                   (left, right, private_kind, source) != (start, end, kind, 'rule')
+                   for left, right, private_kind, source in private_spans):
+                continue
+            matches.append((start, end, value, kind))
+
+    namespace = secrets.token_hex(8)
+    markers, by_value = {}, {}
+    parts, replacements = [], []
+    last = 0
+    for start, end, value, kind in sorted(matches, key=lambda match: (match[0], -match[1])):
+        if start < last:
+            continue
+        if value not in by_value:
+            marker = f'[[PUBLIC_KNOWN_{namespace}_{len(markers)}]]'
+            markers[marker] = (value, kind)
+            by_value[value] = marker
+        marker = by_value[value]
+        parts.extend((text[last:start], marker))
+        replacements.append((start, end, len(marker) - (end - start)))
+        last = end
+    parts.append(text[last:])
+
+    def shifted(position):
+        offset = 0
+        for start, end, delta in replacements:
+            if position < end:
+                return min(position, start) + offset
+            offset += delta
+        return position + offset
+
+    return ''.join(parts), markers, [(shifted(left), shifted(right)) for left, right in title_spans]
+
+
 def redact_text(text, vault, known=(), model=None, local_call=ollama_json,
                 public_terms=(), on_progress=None, final_transform=None,
-                protected_markers=(), word_boundary_terms=()):
+                protected_markers=(), word_boundary_terms=(), saved_public=(), on_release=None):
     if not isinstance(text, str) or len(text) > 12000 or '__PRIVATE_' in text:
         raise Blocked('Input too large or contains reserved reference syntax.')
     entities = list(known)
@@ -591,6 +632,9 @@ def redact_text(text, vault, known=(), model=None, local_call=ollama_json,
     # text cannot be claimed twice and first writer wins. Presentation only.
     found_by = {entity['text'].casefold(): 'known' for entity in entities
                 if isinstance(entity, dict) and isinstance(entity.get('text'), str)}
+    # A full stop ends a capitalised word sequence. Leave dotted names to the
+    # local model, with explicit punctuation allowed in terminal legal suffixes.
+    client_word = r'[A-Z][\w&\x27-]*'
     # Each rule is (kind, pattern) or (kind, pattern, accept). A rule whose
     # alphabet alone would also describe ordinary text supplies accept, a
     # predicate on the matched value, instead of trying to encode the judgement
@@ -672,14 +716,13 @@ def redact_text(text, vault, known=(), model=None, local_call=ollama_json,
                   r'(?::\d{1,5})?(?!\d)(?!\.\d)'),
         # Engagement introductions strongly identify the commissioning client,
         # including company names that have no legal suffix.
-        ('CLIENT', r'(?m)(?:^|(?<=[.!?])\s)([A-Z][\w&\x27.-]*'
-                   r'(?:\s+[A-Z][\w&\x27.-]*){1,5})'
+        ('CLIENT', rf'(?m)(?:^|(?<=[.!?])\s)({client_word}(?:\s+{client_word}){{1,5}})'
                    r'(?=\s+(?:approached|engaged|commissioned|contracted|hired|asked)\b)'),
         # Formal legal names are unambiguous enough not to leave to a small
         # model. Limit the leading words so a sentence cannot be swept in.
-        ('CLIENT', r'\b([A-Z][\w&\x27.-]*(?:\s+[A-Z][\w&\x27.-]*){0,5}\s+'
-                   r'(?:Limited|Ltd\.?|LLC|L\.L\.C\.?|PLC|Inc\.?|Incorporated|'
-                   r'Corporation|Corp\.?|Company|Co\.?|GmbH|AG|S\.A\.?))\b'),
+        ('CLIENT', rf'\b({client_word}(?:\s+{client_word}){{0,5}}\s+'
+                   r'(?:(?:Limited|LLC|PLC|Incorporated|Corporation|Company|GmbH|AG)\b|'
+                   r'(?:Ltd|L\.L\.C|Inc|Corp|Co|S\.A)\b\.?))'),
         # A capitalised name immediately describing a concrete application is
         # a named client system; a role label on its own remains public.
         #
@@ -691,9 +734,9 @@ def redact_text(text, vault, known=(), model=None, local_call=ollama_json,
         # Measured: that heading put "Exposed" in the vault as a CLIENT, which
         # then masked every "exposed" in a covering email and left the prose
         # unreadable — and Review cannot give a word back.
-        ('CLIENT', r'\b([A-Z][\w&\x27.-]*(?:\s+[A-Z][\w&\x27.-]*){1,4})'
+        ('CLIENT', rf'\b({client_word}(?:\s+{client_word}){{1,4}})'
                    r'(?=\s+(?:web\s+)?(?:application|app|portal|platform|system|service)\b)'),
-        ('CLIENT', r'(?<=[a-z]\s)([A-Z][\w&\x27.-]*)'
+        ('CLIENT', rf'(?<=[a-z]\s)({client_word})'
                    r'(?=\s+(?:web\s+)?(?:application|app|portal|platform|system|service)\b)'),
         # A capitalised multi-word name ending in a system/product descriptor is
         # a named client system ("Helix Billing System", "Vega Payment Gateway",
@@ -705,7 +748,7 @@ def redact_text(text, vault, known=(), model=None, local_call=ollama_json,
         # possessive is skipped so the determiner is left out of the masked
         # value and the rule re-anchors on the name itself.
         ('CLIENT', r'\b(?!(?i:the|a|an|this|that|these|those|our|your|their|its|his|her|my)\s)'
-                   r'([A-Z][\w&\x27.-]*(?:\s+[A-Z][\w&\x27.-]*){0,4}\s+'
+                   rf'({client_word}(?:\s+{client_word}){{0,4}}\s+'
                    r'(?:Gateway|Platform|Portal|Pipeline|Engine|Dashboard|Console|'
                    r'Suite|Hub|Datastore|Warehouse|Exchange|Ledger|Registry|'
                    r'System|Service|App|Application))\b'),
@@ -730,7 +773,7 @@ def redact_text(text, vault, known=(), model=None, local_call=ollama_json,
         # A title/honorific before a capitalised word is almost always a
         # specific person. High precision, so it leads the name rules.
         ('PERSON', r'\b(?:Mr|Mrs|Ms|Miss|Mx|Dr|Prof|Professor|Sir|Dame|Lord|Lady)\.?\s+'
-                   r'[A-Z][\w\x27.-]*(?:\s+[A-Z][\w\x27.-]*){0,2}'),
+                   r'[A-Z][\w\x27-]*(?:\s+[A-Z][\w\x27-]*){0,2}'),
         # A broad "two or more consecutive capitalised words" PERSON rule used
         # to live here, but it swept up Title-Case technical phrases common in
         # security work ("Apache HTTP Server", "Broken Access Control", "Enable
@@ -770,18 +813,35 @@ def redact_text(text, vault, known=(), model=None, local_call=ollama_json,
         if value.casefold() in boundary_terms:
             pattern = r'(?<!\w)' + pattern + r'(?!\w)'
         return pattern
+    public_markers = {}
+    public_pattern = None
+    title_spans = finding_title_spans(text)
+    if saved_public:
+        private_spans = [(match.start(), match.end(), entity['kind'],
+                          found_by[entity['text'].casefold()])
+                         for entity in entities
+                         for match in re.finditer(match_pattern(entity['text']), text, re.I)
+                         if not is_generic_finding_title_match(entity, *match.span(), title_spans)]
+        text, public_markers, title_spans = mask_saved_public(text, saved_public, private_spans, title_spans)
+        protected_markers = (*protected_markers, *public_markers)
+        if public_markers:
+            public_pattern = '|'.join(map(re.escape, public_markers))
     # Obvious paths, URLs, emails and labeled secrets are already covered. Hide them
     # before asking the model so it cannot paraphrase a name embedded in a path.
-    local_text = text
+    local_parts = re.split(f'({public_pattern})', text) if public_pattern else [text]
     model_markers = set(protected_markers)
     marker_namespace = secrets.token_hex(6)
     for index, entity in enumerate(sorted(entities, key=lambda e: -len(e['text']))):
         marker = 'OPAQUELOCALREFERENCE' + marker_namespace + 'X' + str(index) + 'END'
         model_markers.add(marker)
-        local_text = re.sub(match_pattern(entity['text']), marker,
-                            local_text, flags=re.IGNORECASE)
+        pattern = match_pattern(entity['text'])
+        local_parts[::2] = [re.sub(pattern, marker, part, flags=re.IGNORECASE) for part in local_parts[::2]]
+    local_text = ''.join(local_parts)
+    prompt = detector_prompt()
+    if public_pattern:
+        prompt += ' Treat [[PUBLIC_KNOWN_...]] markers as opaque. Do not extract them or include them in a span.'
     messages = [
-        {'role': 'system', 'content': detector_prompt() + ' JSON schema: ' + json.dumps(ENTITY_SCHEMA)},
+        {'role': 'system', 'content': prompt + ' JSON schema: ' + json.dumps(ENTITY_SCHEMA)},
         {'role': 'user', 'content': json.dumps({'text_to_analyze': local_text}, ensure_ascii=False)}]
     for attempt in range(2):
         if on_progress:
@@ -801,9 +861,12 @@ def redact_text(text, vault, known=(), model=None, local_call=ollama_json,
                 if candidate['text'].casefold() in marker_names:
                     continue
                 pieces = [candidate['text']]
+                includes_public = False
                 for marker in model_markers:
-                    pieces = [piece for part in pieces
-                              for piece in re.split(re.escape(marker), part, flags=re.IGNORECASE)]
+                    fragments = [piece for part in pieces
+                                 for piece in re.split(re.escape(marker), part, flags=re.IGNORECASE)]
+                    includes_public |= marker in public_markers and len(fragments) != len(pieces)
+                    pieces = fragments
                 if len(pieces) == 1:
                     candidates.append(candidate)
                     continue
@@ -812,8 +875,14 @@ def redact_text(text, vault, known=(), model=None, local_call=ollama_json,
                 # marker rule asks for. Keep those fragments.
                 for piece in pieces:
                     piece = piece.strip(' :,;"\'')
+                    kind = candidate.get('kind', 'VALUE')
+                    # Sentence punctuation beside a public marker can leave a
+                    # fragment like ". The". Ignore the stopword but preserve
+                    # punctuation in any actual private finding.
+                    if includes_public and is_stopword_label({'text': piece.strip(' \t\r\n.!?'), 'kind': kind}):
+                        continue
                     if len(piece) >= 3:
-                        candidates.append({'text': piece, 'kind': candidate.get('kind', 'VALUE')})
+                        candidates.append({'text': piece, 'kind': kind})
             statuses = [(e, entity_status(e, text)) for e in candidates]
             usable = [(e, s) for e, s in statuses if s in ('valid', 'oversized')]
             dropped = len(statuses) - len(usable)
@@ -873,7 +942,9 @@ def redact_text(text, vault, known=(), model=None, local_call=ollama_json,
     # directly after a value already judged private, so this rule cannot
     # introduce an entity of its own, and it is registered as a whole-word term
     # so a short form never matches inside an unrelated word.
-    for entity in list(entities):
+    acronym_sources = entities + [{'text': marker, 'kind': kind}
+                                  for marker, (_, kind) in public_markers.items()]
+    for entity in acronym_sources:
         if entity['kind'] not in ('CLIENT', 'PROJECT', 'PERSON', 'SCOPE', 'VALUE'):
             continue
         pattern = re.escape(entity['text']) + r'\s*\(\s*([A-Z][A-Za-z0-9&.-]{1,9})\s*\)'
@@ -895,7 +966,6 @@ def redact_text(text, vault, known=(), model=None, local_call=ollama_json,
     protected = sorted((m.start(), m.end()) for marker in protected_markers
                        for m in re.finditer(re.escape(marker), text, flags=re.IGNORECASE))
     spans = []
-    title_spans = finding_title_spans(text)
     for entity in entities:
         for match in re.finditer(match_pattern(entity['text']), text, flags=re.IGNORECASE):
             # Preserve marker spans even if an extraction crosses a marker or
@@ -935,9 +1005,27 @@ def redact_text(text, vault, known=(), model=None, local_call=ollama_json,
         last = end
     parts.append(text[last:])
     result = ''.join(parts)
+    released = []
+    if public_markers:
+        private_values = [(value.casefold(), ref) for ref, value in vault.values.items()]
+
+        def restore_public(match):
+            value, kind = public_markers[match.group()]
+            folded = value.casefold()
+            # A different occurrence may have established a private value
+            # inside this one while the marker was in place.
+            for private, ref in private_values:
+                if private in folded:
+                    return vault.hide(value, kind, source=vault.sources.get(ref, 'rule'))
+            released.append(value)
+            return value
+
+        result = re.sub(public_pattern, restore_public, result)
     if final_transform is not None:
         result = final_transform(result)
     vault.assert_absent(result, public_terms)
+    if on_release is not None:
+        on_release(list(dict.fromkeys(released)))
     return result
 
 

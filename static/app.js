@@ -5,6 +5,8 @@ const dispatched = new Set();
 let current = null;
 let connected = false;
 let selectedComparison = null;
+let comparisonKey = null;
+let boundaryEdit = null;
 let polling = false;
 // How many values were hidden when a re-check started, so the finished pass can
 // report what it added. Null means no re-check is in flight.
@@ -269,7 +271,7 @@ const sourceOf = (sources, ref) =>
   Object.hasOwn(SOURCE_LABEL, sources?.[ref]) ? sources[ref] : 'rule';
 
 // Nodes, never HTML: a private value could otherwise carry markup into the page.
-function paintSpans(target, spans, sources) {
+function paintSpans(target, spans, sources, review = false) {
   target.replaceChildren();
   for (const span of spans) {
     if (span.released) {
@@ -282,18 +284,53 @@ function paintSpans(target, spans, sources) {
     if (!span.ref) { target.append(document.createTextNode(span.text)); continue; }
     const kind = kindOfToken(span.ref);
     const source = sourceOf(sources, span.ref);
-    const mark = node('span', 'hidden-value kind-' + kind + ' source-' + source, span.text);
+    const mark = node('span', review ? 'token' : 'hidden-value kind-' + kind + ' source-' + source, span.text);
     mark.dataset.ref = span.ref;
     mark.title = kind.toUpperCase() + ' — hidden before sending, ' + SOURCE_LABEL[source];
     target.append(mark);
   }
 }
 
+function paintReviewSpans(target, pending) {
+  const original = Array.from(pending.original);
+  const text = (start, end) => original.slice(start, end).join('');
+  const fragment = document.createDocumentFragment();
+  let cursor = 0;
+  for (const {start, end, ref} of pending.spans) {
+    const value = text(start, end);
+    const kind = ref ? kindOfToken(ref) : '';
+    const source = sourceOf(pending.sources, ref);
+    const className = ref ? (target.id === 'review-text' ? 'token' : `hidden-value kind-${kind} source-${source}`)
+      : 'public-token';
+    const mark = node('span', `review-mark ${className}`);
+    mark.dataset.start = start;
+    if (ref) mark.dataset.ref = ref;
+    else mark.dataset.released = value;
+    mark.title = ref ? `${kind.toUpperCase()} — ${SOURCE_LABEL[source]}. Click to mark public.`
+      : 'Marked public. Click to conceal it.';
+    const label = ref && target.id !== 'original-text' ? ref.slice(2, -2) : value;
+    mark.append(boundaryHandle('left', '[['), node('span', 'value-text', label), boundaryHandle('right', ']]'));
+    fragment.append(text(cursor, start), mark);
+    cursor = end;
+  }
+  fragment.append(text(cursor));
+  target.replaceChildren(fragment);
+}
+
+function boundaryHandle(edge, brackets) {
+  const handle = node('button', 'boundary-handle', brackets);
+  handle.type = 'button';
+  handle.dataset.edge = edge;
+  handle.title = `Move the ${edge} bracket with the Left and Right arrow keys`;
+  handle.setAttribute('aria-label', handle.title);
+  return handle;
+}
+
 // The redacted side: every token coloured by its kind, carrying the same ref as
 // the value it replaced so hovering either one highlights the pair. Values the
 // reviewer has released are marked here too, so they can be seen and concealed
 // from this pane as well as from Review.
-function paintRedacted(target, text, sources, released) {
+function paintRedacted(target, text, sources, released, review = false) {
   const parts = [];
   for (const part of splitOnTokens(text)) {
     if (part.token !== undefined) { parts.push({text: part.token, ref: part.token}); continue; }
@@ -310,21 +347,29 @@ function paintRedacted(target, text, sources, released) {
     }
     parts.push({text: rest, ref: null});
   }
-  paintSpans(target, parts, sources);
+  paintSpans(target, parts, sources, review);
 }
 
-function showComparison(data) {
+function showComparison(data, editable = false) {
   $('comparison').hidden = !$('compare-toggle').checked || !data;
   if (!data) return;
   const original = data.original ?? data.text ?? '';
   const redacted = data.redacted ?? null;
   const sources = data.sources ?? {};
-  const aligned = redacted ? alignToOriginal(original, redacted) : null;
-  if (aligned) paintSpans($('original-text'), aligned, sources);
-  else $('original-text').textContent = original;
   const released = data.released ?? [];
-  if (redacted) paintRedacted($('redacted-text'), redacted, sources, released);
-  else $('redacted-text').textContent = 'Checking locally…';
+  const key = JSON.stringify([data.id, original, redacted, sources, released, data.outbound, editable]);
+  if (comparisonKey === key) return;
+  comparisonKey = key;
+  if (editable && data.spans) {
+    paintReviewSpans($('original-text'), data);
+    paintReviewSpans($('redacted-text'), data);
+  } else {
+    const aligned = redacted ? alignToOriginal(original, redacted) : null;
+    if (aligned) paintSpans($('original-text'), aligned, sources);
+    else $('original-text').textContent = original;
+    if (redacted) paintRedacted($('redacted-text'), redacted, sources, released);
+    else $('redacted-text').textContent = 'Checking locally…';
+  }
   if (data.outbound) paintRedacted($('outbound-text'), data.outbound, sources, released);
   else $('outbound-text').textContent = 'No message has been sent.';
   showLegend(redacted, sources);
@@ -401,45 +446,11 @@ function renderReview(chat) {
   // Polling re-renders every second; rebuilding unchanged text would drop the
   // selection the reviewer is about to mark.
   const released = chat.pending.released || [];
-  const key = text + '\u0000' + released.join('\u0000');
+  const key = JSON.stringify([chat.pending.id, chat.pending.revision, text, released]);
   if (target.dataset.rendered === key) return;
   target.dataset.rendered = key;
-  target.replaceChildren();
-  // Two kinds of mark, and the reviewer can click either. A token is a value
-  // still hidden; a released value is one they have already judged public, so
-  // it is shown in brackets here even though it is sent as ordinary text --
-  // the brackets are how this page says "this one is going out as it reads".
-  const marks = [];
-  for (const match of text.matchAll(TOKEN)) {
-    marks.push({at: match.index, text: match[0], ref: match[0]});
-  }
-  for (const value of released) {
-    for (let from = 0; ; ) {
-      const at = text.indexOf(value, from);
-      if (at < 0) break;
-      marks.push({at, text: value, released: value});
-      from = at + value.length;
-    }
-  }
-  marks.sort((a, b) => a.at - b.at);
-  let last = 0;
-  for (const mark of marks) {
-    if (mark.at < last) continue;   // overlapping claims: the first one wins
-    if (mark.at > last) target.append(document.createTextNode(text.slice(last, mark.at)));
-    if (mark.ref) {
-      const span = node('span', 'token', mark.text);
-      span.dataset.ref = mark.ref;
-      span.title = 'Hidden before sending. Click to mark it public and send it as text.';
-      target.append(span);
-    } else {
-      const span = node('span', 'public-token', '[[' + mark.text + ']]');
-      span.dataset.released = mark.released;
-      span.title = 'You marked this public, so it is sent as ordinary text. Click to conceal it.';
-      target.append(span);
-    }
-    last = mark.at + mark.text.length;
-  }
-  target.append(document.createTextNode(text.slice(last)));
+  if (chat.pending.spans) paintReviewSpans(target, chat.pending);
+  else paintRedacted(target, text, chat.pending.sources, released, true);
 }
 // A chat service frames a returned document in its own block; the companion fences
 // those so they can be shown, and copied, separately from the prose.
@@ -624,7 +635,8 @@ function render() {
   }
   renderReview(chat);
   const latest = [...chat.messages].reverse().find(m => m.role === 'user');
-  showComparison(selectedComparison || chat.pending || (chat.state === 'filtering' ? {original: chat.draft} : latest));
+  showComparison(selectedComparison || chat.pending || (chat.state === 'filtering' ? {original: chat.draft} : latest),
+    !selectedComparison && chat.state === 'reviewing');
   showExtraction(chat);
   $('status-text').textContent = !active && modelDown ? modelReason : (chat.progress || 'Ready');
   $('status').classList.toggle('stalled', !active && modelDown);
@@ -683,11 +695,13 @@ async function poll() {
   polling = true;
   try {
     for (const chat of chats.values()) {
-      if (!busy(chat)) continue;
+      if (!busy(chat) || (boundaryEdit?.chat === chat && boundaryEdit.steps.length)) continue;
       try {
         const epoch = chat.epoch;
         const data = await api('chats/' + chat.id, null, 'GET');
         if (!chats.has(chat.id) || chat.epoch !== epoch || !busy(chat)) continue;
+        if (data.pending?.id === chat.pending?.id &&
+            (data.pending?.revision ?? 0) < (chat.pending?.revision ?? 0)) continue;
         Object.assign(chat, data);
         if (chat.state === 'sending' && chat.browserProgress) chat.progress = chat.browserProgress;
         if (chat.state === 'prepared') await dispatch(chat);
@@ -907,13 +921,18 @@ $('restore-reply').onclick = async () => {
 async function toggleValue(event) {
   const chat = chats.get(current);
   if (!chat?.pending || chat.state !== 'reviewing') return;
-  // Not the original pane. The spans there are inferred by aligning the
-  // original against the redacted text, and that alignment anchors on the next
-  // literal it can find: with "Start Alpha for Beta for Gamma end" it labels
-  // the first span "Alpha", so a click would release the whole "Alpha for
-  // Beta" mapping -- more text than the reviewer pointed at. Every other pane
-  // carries real references.
-  if (event.target.closest('#original-text')) return;
+  if (event.target.closest('.boundary-handle') ||
+      (event.currentTarget === $('comparison') && selectedComparison)) return;
+  // Dragging across a value to select part of it ends in a click on that same
+  // value. Without this, selecting "CVE-2023-4863" inside a released
+  // "[[CVE-2023-4863. The]]" to narrow it would conceal the whole thing first.
+  if (!window.getSelection().isCollapsed) return;
+  // The original pane is where the readable words are, so it is the pane a
+  // reviewer reaches for first. Its highlights are inferred by aligning the
+  // two texts though, and that alignment can attach the wrong words to a
+  // reference, so a click there sends the words that were on screen and the
+  // server refuses anything that does not match them exactly.
+  const inferred = !!event.target.closest('#original-text');
   const hidden = event.target.closest('[data-ref]');
   const shown = event.target.closest('[data-released]');
   if (!hidden && !shown) return;
@@ -926,7 +945,9 @@ async function toggleValue(event) {
   if (shown && !(chat.pending.released || []).includes(value)) return;
   try {
     if (hidden) {
-      Object.assign(chat, await api(`chats/${chat.id}/reveal`, {turn: chat.pending.id, ref}));
+      Object.assign(chat, await api(`chats/${chat.id}/reveal`,
+        {turn: chat.pending.id, ref,
+          expect: inferred ? (hidden.querySelector('.value-text') || hidden).textContent : undefined}));
       $('review-selection').textContent = location.hostname !== '127.0.0.1'
         ? 'Marked public for this message. It is sent as ordinary text — click it to conceal it.'
         : 'Marked public and remembered. It is sent as ordinary text — click it to conceal it.';
@@ -943,10 +964,83 @@ $('review-text').addEventListener('click', toggleValue);
 // wherever the reviewer happens to be reading it.
 $('comparison').addEventListener('click', toggleValue);
 
+function boundaryKey(event) {
+  const handle = event.target.closest('.boundary-handle');
+  if (!handle) return;
+  if (event.key === 'Escape') {
+    event.preventDefault();
+    handle.blur();
+    return;
+  }
+  if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+  event.preventDefault();
+  const chat = chats.get(current);
+  if (chat?.state !== 'reviewing') return;
+  let edit = boundaryEdit;
+  if (edit?.handle !== handle) {
+    edit = {chat, turn: chat.pending.id, handle, steps: []};
+    boundaryEdit = edit;
+  }
+  edit.steps.push(event.key === 'ArrowLeft' ? -1 : 1);
+  if (edit.steps.length === 1) void moveBoundary(edit);
+}
+
+async function moveBoundary(edit) {
+  const {chat, turn} = edit;
+  $('approve').disabled = true;
+  chat.epoch = (chat.epoch || 0) + 1;
+  try {
+    while (edit.steps.length && boundaryEdit === edit && document.activeElement === edit.handle &&
+           chat.state === 'reviewing' && chat.pending?.id === turn && current === chat.id) {
+      const step = edit.steps[0];
+      const {pending} = chat;
+      const markStart = Number(edit.handle.parentElement.dataset.start);
+      const pane = edit.handle.closest('pre');
+      const {edge} = edit.handle.dataset;
+      const index = pending.spans.findIndex(span => span.start === markStart);
+      if (index < 0) break;
+      const span = pending.spans[index];
+      const start = span.start + (edge === 'left' ? step : 0);
+      const end = span.end + (edge === 'right' ? step : 0);
+      const original = Array.from(pending.original);
+      const minimum = pending.spans[index - 1]?.end ?? 0;
+      const maximum = pending.spans[index + 1]?.start ?? original.length;
+      if (start >= minimum && end <= maximum && start < end &&
+          end - start <= Math.max(200, span.end - span.start) && original.slice(start, end).join('').trim()) {
+        const updated = await api(`chats/${chat.id}/resize`,
+          {turn, revision: pending.revision ?? 0, start: markStart, edge, step});
+        if (chat.pending?.id !== turn || chat.state !== 'reviewing' ||
+            updated.pending.revision < (chat.pending.revision ?? 0)) break;
+        const refocus = current === chat.id && document.activeElement === edit.handle;
+        Object.assign(chat, updated);
+        if (current === chat.id) { error(''); render(); }
+        if (refocus) {
+          edit.handle = pane.querySelector(`[data-start="${start}"] [data-edge="${edge}"]`);
+          edit.handle?.focus();
+        }
+      }
+      edit.steps.shift();
+    }
+  } catch (e) {
+    if (current === chat.id) error(e.message);
+  } finally {
+    edit.steps.length = 0;
+    if (boundaryEdit === edit) $('approve').disabled = false;
+  }
+}
+
+for (const id of ['original-text', 'redacted-text', 'review-text']) {
+  $(id).addEventListener('keydown', boundaryKey);
+}
+
 document.addEventListener('selectionchange', () => {
   const selection = window.getSelection();
   const inside = selection.rangeCount && $('review-text').contains(selection.getRangeAt(0).commonAncestorContainer);
   selected = inside ? selection.toString().trim() : '';
+  // A public value is shown [[like this]] and the brackets are display only,
+  // so a selection that takes them in means the value inside. Left alone when
+  // a hidden reference is in the selection, which mark refuses on its own.
+  if (selected && !/\[\[PRIVATE_/.test(selected)) selected = selected.replace(/^\[\[/, '').replace(/\]\]$/, '').trim();
   $('mark-selection').disabled = !selected;
   $('review-selection').textContent = selected ? 'Selected: ' + (selected.length > 60 ? selected.slice(0, 60) + '…' : selected) : 'Select text above to mark it.';
 });
@@ -954,6 +1048,17 @@ $('mark-selection').onclick = async () => {
   const chat = chats.get(current); if (!chat?.pending || !selected) return;
   try {
     const kind = $('review-kind').value;
+    if (kind === 'PUBLIC') {
+      // Only part of a released value is the public one: keep just that part
+      // as public. The outgoing text does not change, only the boundary.
+      Object.assign(chat, await api(`chats/${chat.id}/narrow`, {turn: chat.pending.id, text: selected}));
+      selected = ''; $('mark-selection').disabled = true;
+      $('review-selection').textContent = location.hostname !== '127.0.0.1'
+        ? 'Only that part is marked public now.'
+        : 'Only that part is marked public now, and that is what is remembered.';
+      error(''); render();
+      return;
+    }
     Object.assign(chat, await api(`chats/${chat.id}/mark`, {turn: chat.pending.id, text: selected, kind}));
     selected = ''; $('mark-selection').disabled = true;
     // Say what actually happened. Everything flagged here, secrets included, is
